@@ -327,6 +327,15 @@ def rot6d_to_matrix(action_10d: np.ndarray) -> np.ndarray:
     return T
 
 
+def _ee_action_to_4x4(action_7d: np.ndarray) -> np.ndarray:
+    """7D 绝对动作 (xyz + rotvec) → 4x4 位姿（基座系）。"""
+    T = np.eye(4)
+    R, _ = cv2.Rodrigues(np.asarray(action_7d[3:6], dtype=np.float64))
+    T[:3, :3] = R
+    T[:3, 3] = np.asarray(action_7d[:3], dtype=np.float64)
+    return T
+
+
 def relative_actions_to_3d_points(
     T_rel_list: list[np.ndarray], T_opt_cam: np.ndarray, T_cam_ee: np.ndarray,
 ) -> np.ndarray:
@@ -1082,7 +1091,6 @@ def main():
     step_count = 0
     ctrl_log: ControlLogger | None = None
     action_queue = []
-    chunk_traj_3d = None
     # UMI relative-EE chunk provenance for the --log (anchor + raw relative per chunk).
     chunk_id = 0
     chunk_ref_ee = None       # 7D EE pose that anchored the current chunk (T_anchor)
@@ -1128,7 +1136,10 @@ def main():
         with KeyboardCommandHandler() as kb:
             state = LoopState.PAUSED
             single_chunk = False
-            viz_pred_rel = None  # 持久化: 叠加保留到下一个 chunk 替换
+            plan_idx = 1              # 本拍计划执行的队列元素（1 基）——融合对齐锚
+            left = 0                  # 队列剩余步数——重规划触发用
+            overlay_poses = None      # 最近一次推理的尖端位姿序列（基座系 4x4），叠加常显
+            plan_idx_at_dispatch = 1
             dispatch_anchor = None  # 异步预取: 派发拍锚定的实测 ee(结果还原与叠层用)
             logger.info("Loop state: PAUSED (press s to engage control)")
 
@@ -1164,8 +1175,9 @@ def main():
                         )
                         resync_ik_safety(ik_pipeline, kinematics, piper)
                         action_queue.clear()
-                        chunk_traj_3d = None
-                        viz_pred_rel = None
+                        left = 0
+                        plan_idx = 1
+                        overlay_poses = None
                         if prefetcher is not None:
                             prefetcher.invalidate()
                         state = LoopState.PAUSED
@@ -1180,16 +1192,18 @@ def main():
                         )
                         resync_ik_safety(ik_pipeline, kinematics, piper)
                         action_queue.clear()
-                        chunk_traj_3d = None
-                        viz_pred_rel = None
+                        left = 0
+                        plan_idx = 1
+                        overlay_poses = None
                         if prefetcher is not None:
                             prefetcher.invalidate()
                         state = LoopState.PAUSED
                         kb.drain()
                     elif key == "s" and state == LoopState.PAUSED:
                         action_queue.clear()
-                        chunk_traj_3d = None
-                        viz_pred_rel = None
+                        left = 0
+                        plan_idx = 1
+                        overlay_poses = None
                         if prefetcher is not None:
                             prefetcher.invalidate()
                         state = LoopState.INFERENCE
@@ -1261,7 +1275,7 @@ def main():
                     if result is not None:
                         gen, dispatch_tick, actions_aa, chunk_rel, infer_ms = result
                         if gen == prefetcher.generation and actions_aa is not None:
-                            skipped = max(tick - dispatch_tick, 0)
+                            skipped = max(plan_idx - plan_idx_at_dispatch, 0)
                             old_len = len(action_queue)
                             overlap = min(
                                 old_len, args.blend_window,
@@ -1294,24 +1308,22 @@ def main():
                             chunk_ref_ee = (
                                 dispatch_anchor.copy() if dispatch_anchor is not None else ee_aa.copy()
                             )
+                            overlay_poses = [_ee_action_to_4x4(a) @ viz_T_cam_ee for a in action_queue]
+                            plan_idx = 1
+                            left = len(action_queue)
                             chunk_rel = np.asarray(chunk_rel) if chunk_rel is not None else None
                             chunk_idx = 0
                             logger.info(
                                 "async chunk %d: infer %.0f ms, skipped %d, blended %d, queued %d",
                                 chunk_id, infer_ms, skipped, overlap, len(action_queue),
                             )
-                            if (not args.no_vis and camera_matrix is not None
-                                    and action_stats is not None and chunk_rel is not None):
-                                viz_pred_rel = unnormalize_actions(
-                                    torch.tensor(chunk_rel), action_stats
-                                ).cpu().numpy()
-                                if viz_pred_rel.ndim == 3:
-                                    viz_pred_rel = viz_pred_rel[0]
-                    # 预取触发: 连续执行中(s 态)队列剩余 ≤ 阈值,或悬停中队列已空。
+                    # 预取触发: 队列剩余步数(left) ≤ 阈值——暂停排空也计数,
+                    # 悬停时维持 ~0.7s 一轮的重推理刷新(叠加常显)。
                     if (not single_chunk
-                            and len(action_queue) <= args.prefetch_threshold):
+                            and left <= args.prefetch_threshold):
                         if prefetcher.dispatch(batch, tick, ee_aa.copy()) is not None:
                             dispatch_anchor = ee_aa.copy()
+                            plan_idx_at_dispatch = plan_idx
                 else:
                     with torch.no_grad():
                         processed = preprocessor(batch)
@@ -1319,13 +1331,6 @@ def main():
                     if len(action_queue) == 0:
                         with torch.no_grad():
                             pred_norm = policy.predict_action_chunk(processed)
-
-                            if not args.no_vis and camera_matrix is not None and action_stats is not None:
-                                viz_pred_rel = unnormalize_actions(
-                                    pred_norm.clone(), action_stats
-                                ).cpu().numpy()
-                                if viz_pred_rel.ndim == 3:
-                                    viz_pred_rel = viz_pred_rel[0]
 
                             pred = postprocessor(pred_norm)
 
@@ -1354,15 +1359,13 @@ def main():
                         # output [T, D] (pred_norm, before the postprocessor made it absolute).
                         chunk_id += 1
                         chunk_ref_ee = ee_aa.copy()
+                        overlay_poses = [_ee_action_to_4x4(a) @ viz_T_cam_ee for a in action_queue]
+                        plan_idx = 1
+                        left = len(action_queue)
                         chunk_rel = pred_norm[0].detach().cpu().numpy()
                         chunk_idx = 0
                         logger.info(f"Predicted chunk of {len(action_queue)} actions")
 
-                    if viz_pred_rel is not None:
-                        T_rel_list = [rot6d_to_matrix(a) for a in viz_pred_rel]
-                        chunk_traj_3d = relative_actions_to_3d_points(
-                            T_rel_list, viz_T_opt_cam, viz_T_cam_ee
-                        )
 
                 # Pop one action (queue advances in both states so overlay cadence
                 # matches inference cadence — typically one new chunk per n_action_steps).
@@ -1374,6 +1377,7 @@ def main():
                     diag["skip_reason"] = "await_chunk"
                 else:
                     action_aa = action_queue.pop(0)
+                    left -= 1
                     diag["popped"] = True
                 diag["action_ee"] = action_aa
                 # Per-tick chunk provenance: anchor + raw relative + the absolute target
@@ -1397,9 +1401,14 @@ def main():
                         cam_img = np.transpose(cam_img[0], (1, 2, 0))
                         cam_img = (cam_img * 255).astype(np.uint8)
                         img_bgr = cv2.cvtColor(cam_img, cv2.COLOR_RGB2BGR)
-                        if camera_matrix is not None and chunk_traj_3d is not None:
-                            pts_2d = project_points_to_image(chunk_traj_3d, camera_matrix)
-                            img_bgr = draw_trajectory_on_image(img_bgr, pts_2d)
+                        if camera_matrix is not None and overlay_poses is not None:
+                            F4 = _ee_action_to_4x4(ee_aa)
+                            M = viz_T_opt_cam @ np.linalg.inv(F4)
+                            first = 0 if state == LoopState.PAUSED else max(plan_idx - 1, 0)
+                            pts3 = np.array([(M @ T)[:3, 3] for T in overlay_poses[first:]])
+                            if len(pts3):
+                                pts_2d = project_points_to_image(pts3, camera_matrix)
+                                img_bgr = draw_trajectory_on_image(img_bgr, pts_2d)
                         cv2.imshow(f"Piper: {cam_name}", img_bgr)
                     cv2.waitKey(1)
 
@@ -1468,6 +1477,7 @@ def main():
                         ee_delta_m=float(np.linalg.norm(action_aa[:3] - ee_aa[:3])),
                         joint_delta_max_rad=float(np.max(np.abs(joint_values - current_joints))),
                     )
+                    plan_idx += 1  # 该动作已真正写入电机——融合对齐锚前进
 
                 step_count += 1
 
@@ -1476,6 +1486,8 @@ def main():
                     single_chunk = False
                     state = LoopState.PAUSED
                     action_queue.clear()
+                    left = 0
+                    plan_idx = 1
                     logger.info("Chunk executed — back to PAUSED")
 
                 elapsed = time.perf_counter() - t0
