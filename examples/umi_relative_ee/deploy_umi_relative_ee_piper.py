@@ -1263,33 +1263,26 @@ def main():
                             # 与锚定在当前位姿的新块不可融合 → 整条替换。
                             executed = max(plan_idx - plan_idx_at_dispatch, 0)
                             remaining_old = len(action_queue) - (plan_idx - 1)
-                            overlap = min(
-                                remaining_old, args.blend_window,
-                                max(0, len(action_chunk_pose_axisAngle) - executed),
-                                max(0, args.n_action_steps - executed),
+                            # 融合窗: 无真实执行(悬停,executed=0)或旧队已空时 overlap=0
+                            # → 循环空转,退化为整条替换——不需要单独的 else 分支
+                            overlap = min(remaining_old, args.blend_window) if executed > 0 else 0
+                            blended = []
+                            for i in range(overlap):
+                                w_old = (overlap - i) / (overlap + 1)
+                                old_t = np.asarray(action_queue[plan_idx - 1 + i], dtype=float)
+                                new_t = np.asarray(action_chunk_pose_axisAngle[executed + i], dtype=float)
+                                blended.append(w_old * old_t + (1.0 - w_old) * new_t)
+                                if ctrl_log is not None:
+                                    ctrl_log.log_merge(
+                                        step=step_count, tick=tick,
+                                        timestep=tick + 1 + i, chunk_id=chunk_id + 1,
+                                        weight=1.0 - w_old,
+                                        existing_abs=old_t, incoming_abs=new_t,
+                                        aggregated_abs=blended[-1], ref_ee=current_endEffector_pose_axisAngle,
+                                    )
+                            action_queue = blended + list(
+                                action_chunk_pose_axisAngle[executed + overlap:args.n_action_steps]
                             )
-                            if executed > 0 and remaining_old > 0:
-                                blended = []
-                                for i in range(overlap):
-                                    w_old = (overlap - i) / (overlap + 1)
-                                    old_t = np.asarray(action_queue[plan_idx - 1 + i], dtype=float)
-                                    new_t = np.asarray(action_chunk_pose_axisAngle[executed + i], dtype=float)
-                                    blended.append(w_old * old_t + (1.0 - w_old) * new_t)
-                                    if ctrl_log is not None:
-                                        ctrl_log.log_merge(
-                                            step=step_count, tick=tick,
-                                            timestep=tick + 1 + i, chunk_id=chunk_id + 1,
-                                            weight=1.0 - w_old,
-                                            existing_abs=old_t, incoming_abs=new_t,
-                                            aggregated_abs=blended[-1], ref_ee=current_endEffector_pose_axisAngle,
-                                        )
-                                action_queue = blended + list(
-                                    action_chunk_pose_axisAngle[executed + overlap:args.n_action_steps]
-                                )
-                            else:
-                                action_queue = list(
-                                    action_chunk_pose_axisAngle[executed:args.n_action_steps]
-                                )
                             chunk_id += 1
                             chunk_ref_endEffector_pose_axisAngle = (
                                 dispatch_anchor_pose_axisAngle.copy() if dispatch_anchor_pose_axisAngle is not None else current_endEffector_pose_axisAngle.copy()
