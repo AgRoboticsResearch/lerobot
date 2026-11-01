@@ -1296,6 +1296,7 @@ def main():
                     if result is not None:
                         gen, dispatch_tick, action_chunk_pose_axisAngle, chunk_rel_rot6d, infer_ms = result
                         if gen == prefetcher.generation and action_chunk_pose_axisAngle is not None:
+                            chunk_id += 1            # 新块转正——融合日志与后续 diag 都用这个编号
                             # 融合对齐锚 = 派发以来真正写入电机的步数(executed)。
                             # 队列不删减 → 旧侧从当前应执行位取:
                             #   action_queue[plan_idx : plan_idx+6] ⊕ 返回值去掉
@@ -1312,7 +1313,7 @@ def main():
                                 if ctrl_log is not None:
                                     ctrl_log.log_merge(
                                         step=step_count, tick=tick,
-                                        timestep=tick + 1 + i, chunk_id=chunk_id + 1,
+                                        timestep=tick + 1 + i, chunk_id=chunk_id,
                                         weight=1.0 - w_old,
                                         existing_abs=old_t, incoming_abs=new_t,
                                         aggregated_abs=blended[-1], ref_ee=current_endEffector_pose_axisAngle,
@@ -1320,7 +1321,6 @@ def main():
                             action_queue = blended + list(
                                 action_chunk_pose_axisAngle[executed + overlap:args.n_action_steps]
                             )
-                            chunk_id += 1
                             # 本块锚定的派发拍位姿——仅进日志溯源(chunk_ref_ee 列), 不参与控制。
                             # 异步路径必有钱: 能收到结果 ⟹ 之前成功派发过 ⟹ 锚已存在, 不设回退
                             # (若不变量被破坏, 这里响亮崩溃好过写一条假溯源)。
@@ -1332,7 +1332,7 @@ def main():
                             chunk_rel_offset = executed
                             logger.info(
                                 "async chunk %d: infer %.0f ms, skipped %d, blended %d, queued %d",
-                                chunk_id, infer_ms, skipped, overlap, len(action_queue),
+                                chunk_id, infer_ms, executed, overlap, len(action_queue),
                             )
                     # 预取触发: 纯倒计时 left ≤ 阈值(暂停也每拍-1),
                     # 悬停时维持 ~0.7s 一轮的重推理刷新(叠加常显)。
