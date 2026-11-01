@@ -1095,7 +1095,7 @@ def main():
     chunk_id = 0
     chunk_ref_ee = None       # 7D EE pose that anchored the current chunk (T_anchor)
     chunk_rel = None          # raw per-step relative model output [T, D] for the current chunk
-    chunk_idx = 0             # position within the current chunk (advances per pop)
+    chunk_idx = 0             # position within the current chunk (advances per taken action)
     # ee 链路(ee_pair)用: 上一控制拍的 EE 位姿,构造 (t-1, t) 观测对;
     # 首拍 None → 用当前位姿自配对(零速,与训练头样本约定一致)。
     prev_ee: np.ndarray | None = None
@@ -1117,7 +1117,7 @@ def main():
         if ctrl_log is None:
             return
         if state == LoopState.PAUSED:
-            # Sync pops every tick (so the overlay advances during pause) but
+            # Sync takes an action every tick (PAUSED 也取, 但 plan_idx 不推进) yet
             # never runs IK while paused → label distinctly from real skips.
             diag["skip_reason"] = "paused"
         elif not diag["popped"]:
@@ -1128,6 +1128,8 @@ def main():
             tick_dt_ms=(time.perf_counter() - t0) * 1000.0,
             state=state.name,
             queue=len(action_queue),
+            plan_idx=plan_idx,
+            left=left,
             e2e_ms=None, wire_ms=None, server_ms=None,
             **diag,
         )
@@ -1136,8 +1138,10 @@ def main():
         with KeyboardCommandHandler() as kb:
             state = LoopState.PAUSED
             single_chunk = False
-            plan_idx = 1              # 本拍计划执行的队列元素（1 基）——融合对齐锚
-            left = 0                  # 队列剩余步数——重规划触发用
+            plan_idx = 1              # 本拍要执行的队列元素(1 基): 取 action_queue[plan_idx-1]——
+                                      # 仅真实执行(IK 成功写入电机)后 +1, 未执行下拍仍取同一个
+            left = 0                  # 纯倒计时: 新队列整体替换时赋值为新队列长度, 此后每拍-1
+                                      # (暂停也减), 只驱动预取触发——与队列剩余长度解耦
             overlay_poses = None      # 最近一次推理的尖端位姿序列（基座系 4x4），叠加常显
             plan_idx_at_dispatch = 1
             dispatch_anchor = None  # 异步预取: 派发拍锚定的实测 ee(结果还原与叠层用)
@@ -1227,6 +1231,10 @@ def main():
                 if state == LoopState.SHUTDOWN:
                     break
 
+                # left 每拍 -1(任何状态,含 PAUSED 与等块拍): 它只是重规划触发的倒计时,
+                # 不等于队列剩余长度——队列不删减,执行进度由 plan_idx 表达。
+                left -= 1
+
                 # ── 8b. Read sensors (always — feedback during pause too) ─
                 current_joints = piper.read_joints()
 
@@ -1275,21 +1283,24 @@ def main():
                     if result is not None:
                         gen, dispatch_tick, actions_aa, chunk_rel, infer_ms = result
                         if gen == prefetcher.generation and actions_aa is not None:
-                            # 融合对齐锚 = 派发以来真正写入电机的步数。
-                            # PAUSED 的队列排空不计(臂没动): 旧队剩余是过期 future 点,
-                            # 与锚定在当前位姿的新块不可融合 → executed=0 时整条替换。
+                            # 融合对齐锚 = 派发以来真正写入电机的步数(executed)。
+                            # 队列不删减 → 旧侧从当前应执行位取:
+                            #   action_queue[plan_idx-1 : plan_idx-1+6] ⊕ 返回值去掉
+                            #   executed 个之后的 [0:6]; 融合结果整条替换旧队列。
+                            # PAUSED 悬停无真实执行(executed=0): 旧队剩余锚定在旧预测,
+                            # 与锚定在当前位姿的新块不可融合 → 整条替换。
                             executed = max(plan_idx - plan_idx_at_dispatch, 0)
-                            old_len = len(action_queue)
+                            remaining_old = len(action_queue) - (plan_idx - 1)
                             overlap = min(
-                                old_len, args.blend_window,
+                                remaining_old, args.blend_window,
                                 max(0, len(actions_aa) - executed),
                                 max(0, args.n_action_steps - executed),
                             )
-                            if executed > 0 and old_len > 0:
+                            if executed > 0 and remaining_old > 0:
                                 blended = []
                                 for i in range(overlap):
                                     w_old = (overlap - i) / (overlap + 1)
-                                    old_t = np.asarray(action_queue[i], dtype=float)
+                                    old_t = np.asarray(action_queue[plan_idx - 1 + i], dtype=float)
                                     new_t = np.asarray(actions_aa[executed + i], dtype=float)
                                     blended.append(w_old * old_t + (1.0 - w_old) * new_t)
                                     if ctrl_log is not None:
@@ -1320,7 +1331,7 @@ def main():
                                 "async chunk %d: infer %.0f ms, skipped %d, blended %d, queued %d",
                                 chunk_id, infer_ms, skipped, overlap, len(action_queue),
                             )
-                    # 预取触发: 队列剩余步数(left) ≤ 阈值——暂停排空也计数,
+                    # 预取触发: 纯倒计时 left ≤ 阈值(暂停也每拍-1),
                     # 悬停时维持 ~0.7s 一轮的重推理刷新(叠加常显)。
                     if (not single_chunk
                             and left <= args.prefetch_threshold):
@@ -1331,7 +1342,7 @@ def main():
                     with torch.no_grad():
                         processed = preprocessor(batch)
 
-                    if len(action_queue) == 0:
+                    if plan_idx - 1 >= len(action_queue):  # 队列不删减: 游标越过队尾才需要新块
                         with torch.no_grad():
                             pred_norm = policy.predict_action_chunk(processed)
 
@@ -1370,17 +1381,16 @@ def main():
                         logger.info(f"Predicted chunk of {len(action_queue)} actions")
 
 
-                # Pop one action (queue advances in both states so overlay cadence
-                # matches inference cadence — typically one new chunk per n_action_steps).
-                # 异步模式下队列可能在等预取结果时暂时为空: 该拍不执行、不写电机,
+                # 队列不删减: 本拍动作按 plan_idx(1 基)取 action_queue[plan_idx-1];
+                # 没有真实执行(暂停/IK失败)时 plan_idx 不前进, 下拍仍取同一个动作——不丢。
+                # 异步模式下等预取结果时游标可能已越过队尾: 该拍不执行、不写电机,
                 # 手臂保持当前目标(与 PAUSED 同样的保持语义),等块到了继续。
-                if use_async and len(action_queue) == 0:
+                if use_async and plan_idx - 1 >= len(action_queue):
                     action_aa = None
                     diag["popped"] = False
                     diag["skip_reason"] = "await_chunk"
                 else:
-                    action_aa = action_queue.pop(0)
-                    left -= 1
+                    action_aa = action_queue[plan_idx - 1]
                     diag["popped"] = True
                 diag["action_ee"] = action_aa
                 # Per-tick chunk provenance: anchor + raw relative + the absolute target
@@ -1393,9 +1403,6 @@ def main():
                     if chunk_rel is not None and chunk_idx < len(chunk_rel):
                         diag["action_rel"] = chunk_rel[chunk_idx]
                     chunk_idx += 1
-                # In single-chunk mode: detect when we just popped the last action
-                # of the chunk so we can return to PAUSED after this tick's write.
-                last_of_chunk = single_chunk and len(action_queue) == 0
 
                 # ── 8e. Render viz with the freshly-computed overlay ─────
                 if not args.no_vis:
@@ -1407,7 +1414,9 @@ def main():
                         if camera_matrix is not None and overlay_poses is not None:
                             F4 = _ee_action_to_4x4(ee_aa)
                             M = viz_T_opt_cam @ np.linalg.inv(F4)
-                            first = 0 if state == LoopState.PAUSED else max(plan_idx - 1, 0)
+                            # 画剩余计划: 队列不删减, plan_idx 之前的是已执行 past;
+                            # PAUSED 冻结 plan_idx → 路径冻结常显(实时重锚不消失)。
+                            first = max(plan_idx - 1, 0)
                             pts3 = np.array([(M @ T)[:3, 3] for T in overlay_poses[first:]])
                             if len(pts3):
                                 pts_2d = project_points_to_image(pts3, camera_matrix)
@@ -1484,7 +1493,10 @@ def main():
 
                 step_count += 1
 
-                # Single-chunk mode: return to PAUSED after executing the whole chunk
+                # Single-chunk mode: return to PAUSED after the whole chunk REALLY
+                # executed (此拍队尾动作已写入电机, plan_idx 已越过队尾;
+                # IK 失败的拍不前进也不丢动作, 下拍重试同一动作)。
+                last_of_chunk = single_chunk and plan_idx - 1 >= len(action_queue)
                 if last_of_chunk:
                     single_chunk = False
                     state = LoopState.PAUSED

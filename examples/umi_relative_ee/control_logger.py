@@ -70,6 +70,7 @@ class ControlLogger:
 
     SCALAR_FIELDS: tuple[str, ...] = (
         "step", "tick", "t_s", "tick_dt_ms", "work_ms", "state", "queue",
+        "plan_idx", "left",
         "popped", "ik_ok", "skip_reason", "action_timestep", "chunk_id",
         "ee_delta_m", "joint_delta_max_rad", "gripper", "e2e_ms", "wire_ms", "server_ms",
     )
