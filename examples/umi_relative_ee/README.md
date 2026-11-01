@@ -269,7 +269,7 @@ citations are in `doc/live_inference_input_contract_and_pose_source.md`.
 
 Each control tick, both `deploy_umi_relative_ee_piper.py` and the async Piper
 client build the **current** 7D absolute EE pose of the `camera_link` frame with
-`ee_pose_aa_from_fk`:
+`ee_pose_from_fk`:
 
 ```text
 [x, y, z, axis_angle_x, axis_angle_y, axis_angle_z, gripper_norm]
@@ -313,8 +313,8 @@ the current pose, and `UmiRelativeStateStep` synthesizes the pair from its own
 instance state (the `state.ndim == 2` branch):
 
 ```python
-ee_aa = ee_pose_aa_from_fk(kinematics, current_joints, gripper_norm)   # [7]
-batch = {OBS_STATE: ee_aa.unsqueeze(0)}                                # [1,7]  single pose
+current_ee_pose = ee_pose_from_fk(kinematics, current_joints, gripper_norm)   # [7]
+batch = {OBS_STATE: current_ee_pose.unsqueeze(0)}                                # [1,7]  single pose
 # inside UmiRelativeStateStep:
 #   previous = current if self._previous_state is None else self._previous_state
 #   state_pair = stack([previous, current])                            # [1,2,7]

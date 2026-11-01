@@ -59,7 +59,7 @@ try:
         START_POSE_DEG,
         KeyboardCommandHandler,
         LoopState,
-        ee_pose_aa_from_fk,
+        ee_pose_from_fk,
         gripper_builtin_to_norm,
         gripper_external_to_norm,
         gripper_norm_to_builtin,
@@ -81,7 +81,7 @@ except ModuleNotFoundError:
         START_POSE_DEG,
         KeyboardCommandHandler,
         LoopState,
-        ee_pose_aa_from_fk,
+        ee_pose_from_fk,
         gripper_builtin_to_norm,
         gripper_external_to_norm,
         gripper_norm_to_builtin,
@@ -1121,7 +1121,7 @@ def run(args: argparse.Namespace) -> None:
                 else:
                     gripper_norm = gripper_builtin_to_norm(piper.read_gripper())
                 gripper_norm = float(np.clip(gripper_norm, 0.0, 1.0))
-                current_ee = ee_pose_aa_from_fk(
+                current_ee = ee_pose_from_fk(
                     kinematics,
                     current_joints,
                     gripper_norm,

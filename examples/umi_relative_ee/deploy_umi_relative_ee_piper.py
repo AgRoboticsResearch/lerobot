@@ -239,12 +239,13 @@ def gripper_builtin_to_norm(pos_mm: float) -> float:
     return (pos_mm - GRIPPER_OPEN_MM) / (GRIPPER_CLOSED_MM - GRIPPER_OPEN_MM)
 
 
-def ee_pose_aa_from_fk(kinematics, joints_deg: np.ndarray, gripper_norm: float) -> np.ndarray:
+def ee_pose_from_fk(kinematics, joints_deg: np.ndarray, gripper_norm: float) -> np.ndarray:
+    """当前 EE 位姿(7D): [x,y,z(基座系), wx,wy,wz(轴角旋转向量), gripper_norm]。"""
     ee_T = kinematics.forward_kinematics(joints_deg)
     pos = ee_T[:3, 3]
     from scipy.spatial.transform import Rotation
-    aa = Rotation.from_matrix(ee_T[:3, :3]).as_rotvec()
-    return np.concatenate([pos, aa, [gripper_norm]]).astype(np.float32)
+    rotvec = Rotation.from_matrix(ee_T[:3, :3]).as_rotvec()
+    return np.concatenate([pos, rotvec, [gripper_norm]]).astype(np.float32)
 
 
 def move_to_pose(piper, gripper, target_deg, *, label, gripper_kp=0.0, gripper_kd=0.0,
@@ -1222,18 +1223,18 @@ def main():
                     gripper_norm = gripper_builtin_to_norm(grip_pos_mm)
                 gripper_norm = np.clip(gripper_norm, 0.0, 1.0)
 
-                ee_aa = ee_pose_aa_from_fk(kinematics, current_joints, gripper_norm)
-                diag["current_ee"] = ee_aa
+                current_ee_pose = ee_pose_from_fk(kinematics, current_joints, gripper_norm)
+                diag["current_ee"] = current_ee_pose
                 diag["current_joints_rad"] = current_joints
                 if chain_kind == "ee_pair":
                     # 新链: 喂 (t-1, t) 两帧 ee 对;首拍自配对 = 零速。
                     # 注意自己带批维 [1,2,7](AddBatch 只处理 1D state/3D 图像)。
-                    pair = ee_aa if prev_ee is None else prev_ee
-                    ee_pair = np.stack([pair, ee_aa]).astype(np.float32)
+                    pair = current_ee_pose if prev_ee is None else prev_ee
+                    ee_pair = np.stack([pair, current_ee_pose]).astype(np.float32)
                     batch = {"observation.ee": torch.from_numpy(ee_pair).unsqueeze(0).to(device)}
-                    prev_ee = ee_aa.copy()
+                    prev_ee = current_ee_pose.copy()
                 else:
-                    state_tensor = torch.from_numpy(ee_aa).unsqueeze(0).to(device)
+                    state_tensor = torch.from_numpy(current_ee_pose).unsqueeze(0).to(device)
                     batch = {OBS_STATE: state_tensor}
                 add_policy_task(batch, policy, args.task)
 
@@ -1285,7 +1286,7 @@ def main():
                                             timestep=tick + 1 + i, chunk_id=chunk_id + 1,
                                             weight=1.0 - w_old,
                                             existing_abs=old_t, incoming_abs=new_t,
-                                            aggregated_abs=blended[-1], ref_ee=ee_aa,
+                                            aggregated_abs=blended[-1], ref_ee=current_ee_pose,
                                         )
                                 action_queue = blended + list(
                                     actions_aa[executed + overlap:args.n_action_steps]
@@ -1296,7 +1297,7 @@ def main():
                                 )
                             chunk_id += 1
                             chunk_ref_ee = (
-                                dispatch_anchor.copy() if dispatch_anchor is not None else ee_aa.copy()
+                                dispatch_anchor.copy() if dispatch_anchor is not None else current_ee_pose.copy()
                             )
                             overlay_poses = [_ee_action_to_4x4(a) @ viz_T_cam_ee for a in action_queue]
                             plan_idx = 1
@@ -1311,8 +1312,8 @@ def main():
                     # 悬停时维持 ~0.7s 一轮的重推理刷新(叠加常显)。
                     if (not single_chunk
                             and left <= args.prefetch_threshold):
-                        if prefetcher.dispatch(batch, tick, ee_aa.copy()) is not None:
-                            dispatch_anchor = ee_aa.copy()
+                        if prefetcher.dispatch(batch, tick, current_ee_pose.copy()) is not None:
+                            dispatch_anchor = current_ee_pose.copy()
                             plan_idx_at_dispatch = plan_idx
                 else:
                     with torch.no_grad():
@@ -1332,7 +1333,7 @@ def main():
                             # 以当前实测 ee 为基准还原绝对 7D(取代旧链的后处理缓存)。
                             pred = to_umi_absolute_actions(
                                 pred.to(torch.float32),
-                                torch.from_numpy(ee_aa).unsqueeze(0).to(pred.device),
+                                torch.from_numpy(current_ee_pose).unsqueeze(0).to(pred.device),
                             )
 
                         actions_aa = pred[0].cpu().numpy()
@@ -1345,10 +1346,10 @@ def main():
                             for i in range(min(args.n_action_steps, len(actions_aa)))
                         ]
                         # UMI chunk provenance for the --log: this chunk is anchored at the
-                        # current EE pose (ee_aa), and chunk_rel is its raw relative model
+                        # current EE pose (current_ee_pose), and chunk_rel is its raw relative model
                         # output [T, D] (pred_norm, before the postprocessor made it absolute).
                         chunk_id += 1
-                        chunk_ref_ee = ee_aa.copy()
+                        chunk_ref_ee = current_ee_pose.copy()
                         overlay_poses = [_ee_action_to_4x4(a) @ viz_T_cam_ee for a in action_queue]
                         plan_idx = 1
                         left = len(action_queue)
@@ -1391,7 +1392,7 @@ def main():
                         cam_img = (cam_img * 255).astype(np.uint8)
                         img_bgr = cv2.cvtColor(cam_img, cv2.COLOR_RGB2BGR)
                         if camera_matrix is not None and overlay_poses is not None:
-                            F4 = _ee_action_to_4x4(ee_aa)
+                            F4 = _ee_action_to_4x4(current_ee_pose)
                             M = viz_T_opt_cam @ np.linalg.inv(F4)
                             # 画剩余计划: 队列不删减, plan_idx 之前的是已执行 past;
                             # PAUSED 冻结 plan_idx → 路径冻结常显(实时重锚不消失)。
@@ -1465,7 +1466,7 @@ def main():
                     diag.update(
                         ik_ok=True, skip_reason=None, ik_joints_rad=joint_values,
                         gripper=gripper_value,
-                        ee_delta_m=float(np.linalg.norm(action_aa[:3] - ee_aa[:3])),
+                        ee_delta_m=float(np.linalg.norm(action_aa[:3] - current_ee_pose[:3])),
                         joint_delta_max_rad=float(np.max(np.abs(joint_values - current_joints))),
                     )
                     plan_idx += 1  # 该动作已真正写入电机——融合对齐锚前进
@@ -1492,7 +1493,7 @@ def main():
 
                 if step_count % 100 == 0:
                     logger.info(
-                        f"Step {step_count}: EE pos [{ee_aa[0]:.3f}, {ee_aa[1]:.3f}, {ee_aa[2]:.3f}]"
+                        f"Step {step_count}: EE pos [{current_ee_pose[0]:.3f}, {current_ee_pose[1]:.3f}, {current_ee_pose[2]:.3f}]"
                     )
 
     except KeyboardInterrupt:
