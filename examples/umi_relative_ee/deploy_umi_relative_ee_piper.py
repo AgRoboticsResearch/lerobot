@@ -1275,19 +1275,22 @@ def main():
                     if result is not None:
                         gen, dispatch_tick, actions_aa, chunk_rel, infer_ms = result
                         if gen == prefetcher.generation and actions_aa is not None:
-                            skipped = max(plan_idx - plan_idx_at_dispatch, 0)
+                            # 融合对齐锚 = 派发以来真正写入电机的步数。
+                            # PAUSED 的队列排空不计(臂没动): 旧队剩余是过期 future 点,
+                            # 与锚定在当前位姿的新块不可融合 → executed=0 时整条替换。
+                            executed = max(plan_idx - plan_idx_at_dispatch, 0)
                             old_len = len(action_queue)
                             overlap = min(
                                 old_len, args.blend_window,
-                                max(0, len(actions_aa) - skipped),
-                                max(0, args.n_action_steps - skipped),
+                                max(0, len(actions_aa) - executed),
+                                max(0, args.n_action_steps - executed),
                             )
-                            if old_len:
+                            if executed > 0 and old_len > 0:
                                 blended = []
                                 for i in range(overlap):
                                     w_old = (overlap - i) / (overlap + 1)
                                     old_t = np.asarray(action_queue[i], dtype=float)
-                                    new_t = np.asarray(actions_aa[skipped + i], dtype=float)
+                                    new_t = np.asarray(actions_aa[executed + i], dtype=float)
                                     blended.append(w_old * old_t + (1.0 - w_old) * new_t)
                                     if ctrl_log is not None:
                                         ctrl_log.log_merge(
@@ -1298,11 +1301,11 @@ def main():
                                             aggregated_abs=blended[-1], ref_ee=ee_aa,
                                         )
                                 action_queue = blended + list(
-                                    actions_aa[skipped + overlap:args.n_action_steps]
+                                    actions_aa[executed + overlap:args.n_action_steps]
                                 )
                             else:
                                 action_queue = list(
-                                    actions_aa[skipped:args.n_action_steps]
+                                    actions_aa[executed:args.n_action_steps]
                                 )
                             chunk_id += 1
                             chunk_ref_ee = (
