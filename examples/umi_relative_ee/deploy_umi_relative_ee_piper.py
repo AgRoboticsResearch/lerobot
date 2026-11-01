@@ -162,7 +162,6 @@ class KeyboardCommandHandler:
     def __init__(self) -> None:
         self._queue: queue.Queue[str] = queue.Queue()   # 跨线程命令队列(线程自带锁)
         self._listener = None
-        self._lock = threading.Lock()
 
     def connect(self) -> None:
         from pynput import keyboard as pk
@@ -586,8 +585,9 @@ class ChunkPrefetcher:
     """s 连续模式的异步预取推理器。
 
     控制线程在队列剩余 ≤ fire_threshold 时把观测快照丢给后台线程,自己继续
-    走心跳;结果用 generation 计数做时效校验——任何暂停/清队事件都会使在途
-    结果作废(与"恢复执行以实测位姿重新锚定"的安全原则一致)。
+    走心跳;结果用 generation 计数做时效校验——清队/模式切换(除 space: 臂未
+    跳变,在途结果仍是合法续推)都会使在途结果作废(与"恢复执行以实测位姿
+    重新锚定"的安全原则一致)。
     """
 
     def __init__(self, worker_fn):
@@ -604,23 +604,23 @@ class ChunkPrefetcher:
     def generation(self) -> int:
         return self._generation
 
-    def dispatch(self, batch, dispatch_tick: int, ee_anchor) -> int | None:
+    def dispatch(self, batch, ee_anchor) -> int | None:
         """提交一份观测快照;已有请求在途时返回 None(不重复派发)。"""
         if self._req_q.empty():
             self._generation += 1
-            self._req_q.put((self._generation, dispatch_tick, batch, ee_anchor))
+            self._req_q.put((self._generation, batch, ee_anchor))
             return self._generation
         return None
 
     def poll(self):
-        """非阻塞收取一份完成结果 (gen, dispatch_tick, actions, infer_ms) 或 None。"""
+        """非阻塞收取一份完成结果 (gen, actions, chunk_rel, infer_ms) 或 None。"""
         try:
             return self._out_q.get_nowait()
         except py_queue.Empty:
             return None
 
     def invalidate(self) -> None:
-        """使在途/已到结果全部作废(暂停、清队、模式切换时调用)。"""
+        """使在途/已到结果全部作废(清队、模式切换时调用;space 不调——臂未跳变)。"""
         self._generation += 1
         while True:
             try:
@@ -923,7 +923,7 @@ def main():
                 req = req_q.get()
                 if req is None:
                     return
-                gen, dispatch_tick, batch, ee_anchor = req
+                gen, batch, ee_anchor = req
                 t0 = time.perf_counter()
                 try:
                     with torch.no_grad():
@@ -937,12 +937,12 @@ def main():
                         pred.to(torch.float32),
                         torch.from_numpy(ee_anchor).unsqueeze(0).to(pred.device),
                     )
-                    out_q.put((gen, dispatch_tick, pred[0].cpu().numpy(),
+                    out_q.put((gen, pred[0].cpu().numpy(),
                                pred_norm[0].detach().cpu().numpy(),
                                (time.perf_counter() - t0) * 1000.0))
                 except Exception as e:  # 推理失败: 交还控制线程走旧块/原地保持
                     logger.warning(f"async inference failed: {e}")
-                    out_q.put((gen, dispatch_tick, None, None,
+                    out_q.put((gen, None, None,
                                (time.perf_counter() - t0) * 1000.0))
 
         prefetcher = ChunkPrefetcher(_infer_worker)
@@ -952,9 +952,7 @@ def main():
         )
 
 
-    # Visualization setup (shared by both modes)
-    with _timed_phase("extract action stats"):
-        action_stats = extract_action_stats(preprocessor) if not args.no_vis else None
+    # Visualization setup
     viz_T_opt_cam = viz_T_cam_ee = camera_matrix = None
     if not args.no_vis:
         with _timed_phase("load kinematic transforms (URDF)"):
@@ -1294,7 +1292,7 @@ def main():
                 if use_async:
                     result = prefetcher.poll()
                     if result is not None:
-                        gen, dispatch_tick, action_chunk_pose_axisAngle, chunk_rel_rot6d, infer_ms = result
+                        gen, action_chunk_pose_axisAngle, chunk_rel_rot6d, infer_ms = result
                         if gen == prefetcher.generation and action_chunk_pose_axisAngle is not None:
                             chunk_id += 1            # 新块转正——融合日志与后续 diag 都用这个编号
                             # 融合对齐锚 = 派发以来真正写入电机的步数(executed)。
@@ -1338,7 +1336,7 @@ def main():
                     # 悬停时维持 ~0.7s 一轮的重推理刷新(叠加常显)。
                     if (not single_chunk
                             and left <= args.prefetch_threshold):
-                        if prefetcher.dispatch(batch, tick, current_endEffector_pose_axisAngle.copy()) is not None:
+                        if prefetcher.dispatch(batch, current_endEffector_pose_axisAngle.copy()) is not None:
                             dispatch_anchor_pose_axisAngle = current_endEffector_pose_axisAngle.copy()
                             plan_idx_at_dispatch = plan_idx
                 
