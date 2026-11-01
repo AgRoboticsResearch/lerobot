@@ -1119,7 +1119,8 @@ def main():
                                       # 仅真实执行(IK 成功写入电机)后 +1, 未执行下拍仍取同一个
             left = 0                  # 纯倒计时: 新队列整体替换时赋值为新队列长度, 此后每拍-1
                                       # (暂停也减), 只驱动预取触发——与队列剩余长度解耦
-            overlay_poses_4x4 = None      # 最近一次推理的尖端位姿序列（基座系 4x4），叠加常显
+            action_queue_endEffector_pose_4x4_list = None      # 队列各位姿的显示位姿序列(基座系 4x4)——每次队列替换时随队列整条重建,
+                                                                # 与 action_queue 逐下标对应; 叠加常显
             plan_idx_at_dispatch = 1
             dispatch_anchor_pose_axisAngle = None  # 异步预取: 派发拍锚定的实测 ee(结果还原与叠层用)
             logger.info("Loop state: PAUSED (press s to engage control)")
@@ -1158,7 +1159,7 @@ def main():
                         action_queue.clear()
                         left = 0
                         plan_idx = 1
-                        overlay_poses_4x4 = None
+                        action_queue_endEffector_pose_4x4_list = None
                         if prefetcher is not None:
                             prefetcher.invalidate()
                         state = LoopState.PAUSED
@@ -1175,7 +1176,7 @@ def main():
                         action_queue.clear()
                         left = 0
                         plan_idx = 1
-                        overlay_poses_4x4 = None
+                        action_queue_endEffector_pose_4x4_list = None
                         if prefetcher is not None:
                             prefetcher.invalidate()
                         state = LoopState.PAUSED
@@ -1184,7 +1185,7 @@ def main():
                         action_queue.clear()
                         left = 0
                         plan_idx = 1
-                        overlay_poses_4x4 = None
+                        action_queue_endEffector_pose_4x4_list = None
                         if prefetcher is not None:
                             prefetcher.invalidate()
                         state = LoopState.INFERENCE
@@ -1299,7 +1300,7 @@ def main():
                             chunk_ref_endEffector_pose_axisAngle = (
                                 dispatch_anchor_pose_axisAngle.copy() if dispatch_anchor_pose_axisAngle is not None else current_endEffector_pose_axisAngle.copy()
                             )
-                            overlay_poses_4x4 = [_axisAngle_to_4x4(a) @ viz_T_cam_ee for a in action_queue]
+                            action_queue_endEffector_pose_4x4_list = [_axisAngle_to_4x4(a) @ viz_T_cam_ee for a in action_queue]
                             plan_idx = 1
                             left = len(action_queue)
                             chunk_rel_rot6d = np.asarray(chunk_rel_rot6d) if chunk_rel_rot6d is not None else None
@@ -1350,7 +1351,7 @@ def main():
                         # output [T, D] (pred_norm, before the postprocessor made it absolute).
                         chunk_id += 1
                         chunk_ref_endEffector_pose_axisAngle = current_endEffector_pose_axisAngle.copy()
-                        overlay_poses_4x4 = [_axisAngle_to_4x4(a) @ viz_T_cam_ee for a in action_queue]
+                        action_queue_endEffector_pose_4x4_list = [_axisAngle_to_4x4(a) @ viz_T_cam_ee for a in action_queue]
                         plan_idx = 1
                         left = len(action_queue)
                         chunk_rel_rot6d = pred_norm[0].detach().cpu().numpy()
@@ -1391,13 +1392,13 @@ def main():
                         cam_img = np.transpose(cam_img[0], (1, 2, 0))
                         cam_img = (cam_img * 255).astype(np.uint8)
                         img_bgr = cv2.cvtColor(cam_img, cv2.COLOR_RGB2BGR)
-                        if camera_matrix is not None and overlay_poses_4x4 is not None:
-                            current_pose_4x4 = _axisAngle_to_4x4(current_endEffector_pose_axisAngle)
-                            M = viz_T_opt_cam @ np.linalg.inv(current_pose_4x4)
+                        if camera_matrix is not None and action_queue_endEffector_pose_4x4_list is not None:
+                            current_endEffector_pose_4x4 = _axisAngle_to_4x4(current_endEffector_pose_axisAngle)
+                            M = viz_T_opt_cam @ np.linalg.inv(current_endEffector_pose_4x4)
                             # 画剩余计划: 队列不删减, plan_idx 之前的是已执行 past;
                             # PAUSED 冻结 plan_idx → 路径冻结常显(实时重锚不消失)。
                             first = max(plan_idx - 1, 0)
-                            pts3 = np.array([(M @ T)[:3, 3] for T in overlay_poses_4x4[first:]])
+                            pts3 = np.array([(M @ T)[:3, 3] for T in action_queue_endEffector_pose_4x4_list[first:]])
                             if len(pts3):
                                 pts_2d = project_points_to_image(pts3, camera_matrix)
                                 img_bgr = draw_trajectory_on_image(img_bgr, pts_2d)
