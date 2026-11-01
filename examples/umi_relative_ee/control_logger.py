@@ -56,8 +56,6 @@ class ControlLogger:
     ensemble can be audited offline — see log_merge for the per-timestep blend):
       chunk_id        which action chunk this tick's target came from
       chunk_ref_ee    7D EE pose that anchored/conditioned that chunk (T_anchor)
-      action_abs      7D absolute EE target from that chunk (T_anchor ∘ ΔT), pre-ensemble
-      action_agg      7D aggregated absolute target actually executed (post weighted_average)
       action_rel      raw relative action ΔT (model output; SYNC: in-process, ASYNC: server-reported)
 
     And, for async runs only, a third sibling records each ensemble blend:
@@ -76,7 +74,7 @@ class ControlLogger:
     )
     ARRAY_FIELDS: tuple[str, ...] = (
         "action_ee", "current_ee", "ik_joints_rad", "current_joints_rad",
-        "chunk_ref_ee", "action_abs", "action_agg", "action_rel",
+        "chunk_ref_ee", "action_rel",
     )
     # Per-blend columns for the async temporal-ensemble audit log (<stem>_merge.csv).
     MERGE_FIELDS: tuple[str, ...] = (

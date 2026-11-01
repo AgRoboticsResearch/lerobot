@@ -1129,7 +1129,7 @@ def main():
                     "ee_delta_m": None, "joint_delta_max_rad": None, "gripper": None,
                     "work_ms": None,
                     "chunk_id": None, "chunk_ref_ee": None,
-                    "action_abs": None, "action_agg": None, "action_rel": None,
+                    "action_rel": None,
                 }
 
                 # ── 8a. Drain keyboard queue ────────────────────────────
@@ -1348,8 +1348,7 @@ def main():
 
                 # 队列不删减: 本拍动作按 plan_idx(1 基)取 action_queue[plan_idx-1];
                 # 没有真实执行(暂停/IK失败)时 plan_idx 不前进, 下拍仍取同一个动作——不丢。
-                # 异步模式下等预取结果时游标可能已越过队尾: 该拍不执行、不写电机,
-                # 手臂保持当前目标(与 PAUSED 同样的保持语义),等块到了继续。
+                # 异步模式下等预取结果时游标可能已越过队尾: 该拍不执行、不写电机, 手臂保持当前目标(与 PAUSED 同样的保持语义),等块到了继续。
                 if use_async and plan_idx - 1 >= len(action_queue):
                     action_pose_axisAngle = None
                     diag["popped"] = False
@@ -1358,12 +1357,10 @@ def main():
                     action_pose_axisAngle = action_queue[plan_idx - 1]
                     diag["popped"] = True
                 diag["action_ee"] = action_pose_axisAngle
-                # Per-tick chunk provenance: anchor + raw relative + the absolute target
-                # (SYNC replays one chunk verbatim, so pre-ensemble == executed).
-                diag["chunk_id"] = chunk_id
+                diag["chunk_id"] = chunk_id 
                 diag["chunk_ref_ee"] = chunk_ref_endEffector_pose_axisAngle
-                diag["action_abs"] = action_pose_axisAngle
-                diag["action_agg"] = action_pose_axisAngle
+
+                # 已经取到了当前拍要发送的目标位姿（一个可被执行值/None）
                 if action_pose_axisAngle is not None:
                     # 队列位置 j(=plan_idx-1)持有的都是新块第 chunk_rel_offset+j 个动作
                     # (融合段为新旧混合,其新成分是该行; 取行号随 plan_idx 走——
