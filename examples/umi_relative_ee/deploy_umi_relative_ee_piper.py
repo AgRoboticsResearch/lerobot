@@ -1129,13 +1129,13 @@ def main():
         with KeyboardCommandHandler() as kb:
             state = LoopState.PAUSED
             single_chunk = False
-            plan_idx = 1              # 本拍要执行的队列元素(1 基): 取 action_queue[plan_idx-1]——
+            plan_idx = 0              # 本拍要执行的队列元素(0 基): 取 action_queue[plan_idx]——
                                       # 仅真实执行(IK 成功写入电机)后 +1, 未执行下拍仍取同一个
             left = 0                  # 纯倒计时: 新队列整体替换时赋值为新队列长度, 此后每拍-1
                                       # (暂停也减), 只驱动预取触发——与队列剩余长度解耦
             action_queue_endEffector_pose_4x4_list = None      # 队列各位姿的显示位姿序列(基座系 4x4)——每次队列替换时随队列整条重建,
                                                                 # 与 action_queue 逐下标对应; 叠加常显
-            plan_idx_at_dispatch = 1
+            plan_idx_at_dispatch = 0
             dispatch_anchor_pose_axisAngle = None  # 异步预取: 派发拍锚定的实测 ee(结果还原与叠层用)
             logger.info("Loop state: PAUSED (press s to engage control)")
 
@@ -1183,7 +1183,7 @@ def main():
                         # 否则下一拍 IK 会从移位前的旧状态出发, 第一解可能跳变
                         action_queue.clear()         # 以下四件套 = 旧计划整体作废:
                         left = 0                     #   触发倒计时清零(悬停立即重新派发)
-                        plan_idx = 1                 #   游标回队首
+                        plan_idx = 0                 #   游标回队首
                         action_queue_endEffector_pose_4x4_list = None   # 叠加轨迹消失
                         if prefetcher is not None:
                             prefetcher.invalidate()  # 代数+1: 在途预取结果回来也不认(旧观测预测的)
@@ -1202,7 +1202,7 @@ def main():
                         resync_ik_safety(ik_pipeline, kinematics, piper)
                         action_queue.clear()
                         left = 0
-                        plan_idx = 1
+                        plan_idx = 0
                         action_queue_endEffector_pose_4x4_list = None
                         if prefetcher is not None:
                             prefetcher.invalidate()
@@ -1215,7 +1215,7 @@ def main():
 
                         action_queue.clear()         # 旧队列作废, 第一块以实测位姿重新锚定
                         left = 0                     # 倒计时清零 → 本拍立即触发首次派发
-                        plan_idx = 1
+                        plan_idx = 0
                         action_queue_endEffector_pose_4x4_list = None
                         if prefetcher is not None:
                             prefetcher.invalidate()
@@ -1298,15 +1298,15 @@ def main():
                         if gen == prefetcher.generation and action_chunk_pose_axisAngle is not None:
                             # 融合对齐锚 = 派发以来真正写入电机的步数(executed)。
                             # 队列不删减 → 旧侧从当前应执行位取:
-                            #   action_queue[plan_idx-1 : plan_idx-1+6] ⊕ 返回值去掉
+                            #   action_queue[plan_idx : plan_idx+6] ⊕ 返回值去掉
                             #   executed 个之后的 [0:6]; 融合结果整条替换旧队列。
                             executed = max(plan_idx - plan_idx_at_dispatch, 0)
-                            remaining_old = len(action_queue) - (plan_idx - 1)
+                            remaining_old = len(action_queue) - plan_idx
                             overlap = min(remaining_old, args.blend_window)
                             blended = []
                             for i in range(overlap):
                                 w_old = (overlap - i) / (overlap + 1)
-                                old_t = np.asarray(action_queue[plan_idx - 1 + i], dtype=float)
+                                old_t = np.asarray(action_queue[plan_idx + i], dtype=float)
                                 new_t = np.asarray(action_chunk_pose_axisAngle[executed + i], dtype=float)
                                 blended.append(w_old * old_t + (1.0 - w_old) * new_t)
                                 if ctrl_log is not None:
@@ -1325,8 +1325,9 @@ def main():
                             # 异步路径必有钱: 能收到结果 ⟹ 之前成功派发过 ⟹ 锚已存在, 不设回退
                             # (若不变量被破坏, 这里响亮崩溃好过写一条假溯源)。
                             chunk_ref_endEffector_pose_axisAngle = dispatch_anchor_pose_axisAngle.copy()
+                            # 钳口中点的6D位姿（机械臂基座系），矩阵形式
                             action_queue_endEffector_pose_4x4_list = [_axisAngle_to_4x4(a) @ viz_T_cam_ee for a in action_queue]
-                            plan_idx = 1
+                            plan_idx = 0
                             left = len(action_queue)
                             chunk_rel_rot6d = np.asarray(chunk_rel_rot6d) if chunk_rel_rot6d is not None else None
                             chunk_rel_offset = executed
@@ -1348,7 +1349,7 @@ def main():
                     with torch.no_grad():
                         processed = preprocessor(batch)
 
-                    if plan_idx - 1 >= len(action_queue):  # 队列不删减: 游标越过队尾才需要新块
+                    if plan_idx >= len(action_queue):  # 队列不删减: 游标越过队尾才需要新块
                         with torch.no_grad():
                             pred_norm = policy.predict_action_chunk(processed)
 
@@ -1380,22 +1381,22 @@ def main():
                         chunk_id += 1
                         chunk_ref_endEffector_pose_axisAngle = current_endEffector_pose_axisAngle.copy()
                         action_queue_endEffector_pose_4x4_list = [_axisAngle_to_4x4(a) @ viz_T_cam_ee for a in action_queue]
-                        plan_idx = 1
+                        plan_idx = 0
                         left = len(action_queue)
                         chunk_rel_rot6d = pred_norm[0].detach().cpu().numpy()
                         chunk_rel_offset = 0
                         logger.info(f"Predicted chunk of {len(action_queue)} actions")
 
 
-                # 队列不删减: 本拍动作按 plan_idx(1 基)取 action_queue[plan_idx-1];
+                # 队列不删减: 本拍动作按 plan_idx(0 基)取 action_queue[plan_idx];
                 # 没有真实执行(暂停/IK失败)时 plan_idx 不前进, 下拍仍取同一个动作——不丢。
                 # 异步模式下等预取结果时游标可能已越过队尾: 该拍不执行、不写电机, 手臂保持当前目标(与 PAUSED 同样的保持语义),等块到了继续。
-                if use_async and plan_idx - 1 >= len(action_queue):
+                if use_async and plan_idx >= len(action_queue):
                     action_pose_axisAngle = None
                     diag["popped"] = False
                     diag["skip_reason"] = "await_chunk"
                 else:
-                    action_pose_axisAngle = action_queue[plan_idx - 1]
+                    action_pose_axisAngle = action_queue[plan_idx]
                     diag["popped"] = True
                 diag["action_ee"] = action_pose_axisAngle
                 diag["chunk_id"] = chunk_id 
@@ -1406,9 +1407,9 @@ def main():
                 if action_pose_axisAngle is not None:
                     # 如果当前拍有可以被执行的目标动作（这个动作一定是通过标准的路径计算出来的）
                     # 队列位置 j 持有的动作，是新到的动作块的第 chunk_rel_offset+j 个动作
-                    # 其中 j = plan_idx + 1，chunk_rel_offset = executed = 新块被请求拍和新块收到拍的差值
+                    # 其中 j = plan_idx，chunk_rel_offset = executed = 新块被请求拍和新块收到拍的差值
                     # 此处计算下标并取值
-                    rel_row = chunk_rel_offset + (plan_idx - 1)
+                    rel_row = chunk_rel_offset + plan_idx
                     diag["action_rel"] = chunk_rel_rot6d[rel_row]
 
                 # ── 8e. Render viz with the freshly-computed overlay ─────
@@ -1435,9 +1436,9 @@ def main():
                         M = viz_T_opt_cam @ np.linalg.inv(current_endEffector_pose_4x4)
                         # 把"记录于替换时刻"的计划位姿搬进以当前实测末端为原点的坐标系;
                         # 再乘 viz_T_opt_cam(固定安装变换, URDF 读入) 转入相机光学系, 供内参投影。
-                        first = plan_idx - 1
-                        # 画剩余计划: 队列不删减, plan_idx-1(0 基)之前的是已执行 past, 不画;
-                        # PAUSED 冻结 plan_idx → 路径冻结常显; 整块执行完 plan_idx 重置 1 → 全程重显。
+                        first = plan_idx
+                        # 画剩余计划: 队列不删减, plan_idx 之前的是已执行 past, 不画;
+                        # PAUSED 冻结 plan_idx → 路径冻结常显; 整块执行完 plan_idx 重置 0 → 全程重显。
                         pts3 = np.array([(M @ T)[:3, 3] for T in action_queue_endEffector_pose_4x4_list[first:]])
                         # 逐个计划位姿: 4x4 复合后取平移分量 → 该计划点在相机光学系下的 3D 坐标
                         if len(pts3): # 游标越过队尾时切片为空, 该拍不画(短暂空白)
@@ -1523,13 +1524,13 @@ def main():
                 # Single-chunk mode: return to PAUSED after the whole chunk REALLY
                 # executed (此拍队尾动作已写入电机, plan_idx 已越过队尾;
                 # IK 失败的拍不前进也不丢动作, 下拍重试同一动作)。
-                last_of_chunk = single_chunk and plan_idx - 1 >= len(action_queue)
+                last_of_chunk = single_chunk and plan_idx >= len(action_queue)
                 if last_of_chunk:
                     single_chunk = False
                     state = LoopState.PAUSED
                     action_queue.clear()
                     left = 0
-                    plan_idx = 1
+                    plan_idx = 0
                     logger.info("Chunk executed — back to PAUSED")
 
                 elapsed = time.perf_counter() - t0
