@@ -1229,9 +1229,10 @@ def main():
                         # 到货照常融合/覆盖队列 = 一次立即的悬停刷新(那次推理不白算)
                         state = LoopState.PAUSED
                         logger.info("space — control paused (arm holds pose, inference still runs)")
-                    
+
+                    # .: 单块试跑——走同步推理路径(8d 的 else 分支), 执行完一块自动回暂停
                     elif key == "dot" and state == LoopState.PAUSED:
-                        # .: 单块试跑——走同步推理路径(8d 的 else 分支), 执行完一块自动回暂停
+                        
                         action_queue.clear()
                         single_chunk = True          # 收尾处(8g 后)检测队尾并自动清零回 PAUSED
                         if prefetcher is not None:
@@ -1287,14 +1288,9 @@ def main():
                         torch.from_numpy(img_chw).unsqueeze(0).to(device)
                     )
 
-                # ── 推理调度 ──
-                # 异步模式(ee_pair 链 + 未 --sync_infer): 所有推理走后台线程。
-                #   s 连续: 队列剩余 ≤ --prefetch_threshold 时预取,结果按
-                #           --blend_window 步线性斜坡融合(旧→新),之后纯新块;
-                #   悬停:   队列空时照常经线程推理,维持叠层低频刷新。
-                # 同步模式(旧链 / single_chunk `.` / --sync_infer): 原路径,
-                # 队列空时现场推理(每拍 retain 同帧相对状态的原语义不变)。
+                # ── 8d. 推理调度 ──
                 use_async = prefetcher is not None and not single_chunk
+                # 异步模式(ee_pair 链 + 未 --sync_infer): 所有推理走后台线程。
                 if use_async:
                     result = prefetcher.poll()
                     if result is not None:
@@ -1304,13 +1300,9 @@ def main():
                             # 队列不删减 → 旧侧从当前应执行位取:
                             #   action_queue[plan_idx-1 : plan_idx-1+6] ⊕ 返回值去掉
                             #   executed 个之后的 [0:6]; 融合结果整条替换旧队列。
-                            # PAUSED 悬停无真实执行(executed=0): 旧队剩余锚定在旧预测,
-                            # 与锚定在当前位姿的新块不可融合 → 整条替换。
                             executed = max(plan_idx - plan_idx_at_dispatch, 0)
                             remaining_old = len(action_queue) - (plan_idx - 1)
-                            # 融合窗: 无真实执行(悬停,executed=0)或旧队已空时 overlap=0
-                            # → 循环空转,退化为整条替换——不需要单独的 else 分支
-                            overlap = min(remaining_old, args.blend_window) if executed > 0 else 0
+                            overlap = min(remaining_old, args.blend_window)
                             blended = []
                             for i in range(overlap):
                                 w_old = (overlap - i) / (overlap + 1)
@@ -1329,9 +1321,10 @@ def main():
                                 action_chunk_pose_axisAngle[executed + overlap:args.n_action_steps]
                             )
                             chunk_id += 1
-                            chunk_ref_endEffector_pose_axisAngle = (
-                                dispatch_anchor_pose_axisAngle.copy() if dispatch_anchor_pose_axisAngle is not None else current_endEffector_pose_axisAngle.copy()
-                            )
+                            # 本块锚定的派发拍位姿——仅进日志溯源(chunk_ref_ee 列), 不参与控制。
+                            # 异步路径必有钱: 能收到结果 ⟹ 之前成功派发过 ⟹ 锚已存在, 不设回退
+                            # (若不变量被破坏, 这里响亮崩溃好过写一条假溯源)。
+                            chunk_ref_endEffector_pose_axisAngle = dispatch_anchor_pose_axisAngle.copy()
                             action_queue_endEffector_pose_4x4_list = [_axisAngle_to_4x4(a) @ viz_T_cam_ee for a in action_queue]
                             plan_idx = 1
                             left = len(action_queue)
@@ -1348,6 +1341,9 @@ def main():
                         if prefetcher.dispatch(batch, tick, current_endEffector_pose_axisAngle.copy()) is not None:
                             dispatch_anchor_pose_axisAngle = current_endEffector_pose_axisAngle.copy()
                             plan_idx_at_dispatch = plan_idx
+                
+                # 同步模式(旧链 / single_chunk `.` / --sync_infer): 原路径,
+                # 队列空时现场推理(每拍 retain 同帧相对状态的原语义不变)。
                 else:
                     with torch.no_grad():
                         processed = preprocessor(batch)
