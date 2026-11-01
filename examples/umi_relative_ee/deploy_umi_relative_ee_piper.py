@@ -1022,6 +1022,15 @@ def main():
         logger.info(f"Camera connected: {cam_name}")
     camera_matrix = resolve_camera_matrix(args, camera_matrix)
 
+    # 可视化相机: 8e 的投影数学(内参 K + 腕部安装外参 + 末端重锚)按单路腕部相机
+    # 设计, 只取第一路; 多配的相机仍进观测 batch, 只是不显示。
+    viz_cam_name = next(iter(cameras))
+    if len(cameras) > 1:
+        logger.warning(
+            "检测到 %d 路相机: 可视化/轨迹叠加仅用第一路 %s",
+            len(cameras), viz_cam_name,
+        )
+
     # Auto-detect RealSense intrinsics if needed
     if not args.no_vis and camera_matrix is None:
         try:
@@ -1371,37 +1380,41 @@ def main():
                     diag["action_rel"] = chunk_rel_rot6d[rel_row]
 
                 # ── 8e. Render viz with the freshly-computed overlay ─────
-                # 可视化: 显示当前相机画面, 并把"剩余计划轨迹"重锚后投影叠加到图上。
-                if not args.no_vis:                  # --no_vis: 无头模式, 整段跳过
-                    for cam_name in cameras:         # 每路相机各画一个窗口
-                        # 取 8c 存入 batch 的原始帧: [1,C,H,W] float 0-1 RGB
-                        # (batch 里是未归一化原图——归一化只发生在推理内部对副本上, 所以能直接还原显示)
-                        cam_img = batch[f"observation.images.{cam_name}"].cpu().numpy()
-                        cam_img = np.transpose(cam_img[0], (1, 2, 0))    # 去批维, CHW → HWC
-                        cam_img = (cam_img * 255).astype(np.uint8)       # [0,1] 浮点 → 0-255 整数
-                        img_bgr = cv2.cvtColor(cam_img, cv2.COLOR_RGB2BGR)  # torch 帧是 RGB, cv2 要 BGR
-                        if camera_matrix is not None and action_queue_endEffector_pose_4x4_list is not None:
-                            # camera_matrix = 相机内参 K(3x3), 拿不到则无法投影, 叠加禁用;
-                            # action_queue_endEffector_pose_4x4_list = 替换时由队列逐元素构建的
-                            #   计划显示位姿序列(基座系 4x4, 与队列逐下标对应), 没推理过则为 None
-                            current_endEffector_pose_4x4 = _axisAngle_to_4x4(current_endEffector_pose_axisAngle)
-                            # 当前实测末端位姿的矩阵形式(基座系), 每拍已在 8b 由 FK 算好
-                            M = viz_T_opt_cam @ np.linalg.inv(current_endEffector_pose_4x4)
-                            # 重锚变换: inv() 把"记录于替换时刻"的计划位姿搬进以当前实测末端为原点的
-                            # 坐标系——计划整体跟着臂走(臂动图移, 无需重新推理);
-                            # 再乘 viz_T_opt_cam(固定安装变换, URDF 读入) 转入相机光学系, 供内参投影。
-                            first = max(plan_idx - 1, 0)
-                            # 画剩余计划: 队列不删减, plan_idx-1(0 基)之前的是已执行 past, 不画;
-                            # PAUSED 冻结 plan_idx → 路径冻结常显; 整块执行完 plan_idx 重置 1 → 全程重显。
-                            pts3 = np.array([(M @ T)[:3, 3] for T in action_queue_endEffector_pose_4x4_list[first:]])
-                            # 逐个计划位姿: 4x4 复合后取平移分量 → 该计划点在相机光学系下的 3D 坐标
-                            if len(pts3):                # 游标越过队尾时切片为空, 该拍不画(短暂空白)
-                                pts_2d = project_points_to_image(pts3, camera_matrix)
-                                # 3D 点经针孔模型(K)投影 → 图像 2D 像素坐标
-                                img_bgr = draw_trajectory_on_image(img_bgr, pts_2d)
-                                # 按队列顺序把 2D 点连成轨迹, 画在原图上
-                        cv2.imshow(f"Piper: {cam_name}", img_bgr)   # 显示(有叠加则画完再显示)
-                    cv2.waitKey(1)                       # 1ms 事件泵——刷新窗口且不阻塞控制循环
+                # 可视化: 显示当前相机画面, 并把"剩余计划轨迹"投影到图上
+                # 单相机设计: 投影数学只对一路腕部相机成立, 直接用启动时定好的 viz_cam_name
+                if not args.no_vis: # 命令行 --no_vis 无头模式, 整段跳过
+                    cam_name = viz_cam_name
+                    # 取 8c 存入 batch 的原始帧: [1,C,H,W] float 0-1 RGB
+                    cam_img = batch[f"observation.images.{cam_name}"].cpu().numpy()
+                    cam_img = np.transpose(cam_img[0], (1, 2, 0))    # 去批维, CHW → HWC
+                    cam_img = (cam_img * 255).astype(np.uint8)       # [0,1] 浮点 → 0-255 整数
+                    img_bgr = cv2.cvtColor(cam_img, cv2.COLOR_RGB2BGR)  # torch 帧是 RGB, cv2 要 BGR
+
+                    # camera_matrix = 相机内参 K(3x3), 拿不到则无法投影, 叠加禁用;
+                    # action_queue_endEffector_pose_4x4_list = 当前维护的目标动作队列
+                    # 需要这俩都存在才能做轨迹投影
+                    if camera_matrix is not None and action_queue_endEffector_pose_4x4_list is not None:
+
+                        # 计算当前相机位姿（矩阵形式）（准确来说应该是末段执行器位姿，但是在我们的链路中，末端执行器位姿就是相机位姿）
+                        # current_endEffector_pose_axisAngle 已在 8b 由 FK 算好
+                        current_endEffector_pose_4x4 = _axisAngle_to_4x4(current_endEffector_pose_axisAngle)
+
+                        # 计算一个 M 用于后续的计算
+                        M = viz_T_opt_cam @ np.linalg.inv(current_endEffector_pose_4x4)
+                        # 把"记录于替换时刻"的计划位姿搬进以当前实测末端为原点的坐标系;
+                        # 再乘 viz_T_opt_cam(固定安装变换, URDF 读入) 转入相机光学系, 供内参投影。
+                        first = plan_idx - 1
+                        # 画剩余计划: 队列不删减, plan_idx-1(0 基)之前的是已执行 past, 不画;
+                        # PAUSED 冻结 plan_idx → 路径冻结常显; 整块执行完 plan_idx 重置 1 → 全程重显。
+                        pts3 = np.array([(M @ T)[:3, 3] for T in action_queue_endEffector_pose_4x4_list[first:]])
+                        # 逐个计划位姿: 4x4 复合后取平移分量 → 该计划点在相机光学系下的 3D 坐标
+                        if len(pts3): # 游标越过队尾时切片为空, 该拍不画(短暂空白)
+                            pts_2d = project_points_to_image(pts3, camera_matrix)
+                            # 3D 点经针孔模型(K)投影 → 图像 2D 像素坐标
+                            img_bgr = draw_trajectory_on_image(img_bgr, pts_2d)
+                            # 按队列顺序把 2D 点连成轨迹, 画在原图上
+                    cv2.imshow(f"Piper: {cam_name}", img_bgr)   # 显示(有叠加则画完再显示)
+                    cv2.waitKey(1) # 1ms 事件泵——刷新窗口且不阻塞控制循环
 
                 # ── 8f. PAUSED: arm holds pose, loop continues ───────────
                 # 异步等块(await_chunk)同样保持: 不写电机,拍照走,块到即续。
