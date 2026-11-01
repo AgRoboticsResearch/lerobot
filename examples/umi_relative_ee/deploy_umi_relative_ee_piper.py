@@ -1360,32 +1360,48 @@ def main():
                 diag["chunk_id"] = chunk_id 
                 diag["chunk_ref_ee"] = chunk_ref_endEffector_pose_axisAngle
 
-                # 已经取到了当前拍要发送的目标位姿（一个可被执行值/None）
+                # 此处写日志的“action_rel”字段，当前要执行的动作，对应原始输出中的那个相对动作是什么，记录这个数
+                # 个人认为这个记录没有任何用，可能是之前的人让AI一股脑全部记录下来的
                 if action_pose_axisAngle is not None:
-                    # 队列位置 j(=plan_idx-1)持有的都是新块第 chunk_rel_offset+j 个动作
-                    # (融合段为新旧混合,其新成分是该行; 取行号随 plan_idx 走,暂停/IK失败拍不前进,重复取同一动作报同一行原始相对输出)。
+                    # 如果当前拍有可以被执行的目标动作（这个动作一定是通过标准的路径计算出来的）
+                    # 队列位置 j 持有的动作，是新到的动作块的第 chunk_rel_offset+j 个动作
+                    # 其中 j = plan_idx + 1，chunk_rel_offset = executed = 新块被请求拍和新块收到拍的差值
+                    # 此处计算下标并取值
                     rel_row = chunk_rel_offset + (plan_idx - 1)
                     diag["action_rel"] = chunk_rel_rot6d[rel_row]
 
                 # ── 8e. Render viz with the freshly-computed overlay ─────
-                if not args.no_vis:
-                    for cam_name in cameras:
+                # 可视化: 显示当前相机画面, 并把"剩余计划轨迹"重锚后投影叠加到图上。
+                if not args.no_vis:                  # --no_vis: 无头模式, 整段跳过
+                    for cam_name in cameras:         # 每路相机各画一个窗口
+                        # 取 8c 存入 batch 的原始帧: [1,C,H,W] float 0-1 RGB
+                        # (batch 里是未归一化原图——归一化只发生在推理内部对副本上, 所以能直接还原显示)
                         cam_img = batch[f"observation.images.{cam_name}"].cpu().numpy()
-                        cam_img = np.transpose(cam_img[0], (1, 2, 0))
-                        cam_img = (cam_img * 255).astype(np.uint8)
-                        img_bgr = cv2.cvtColor(cam_img, cv2.COLOR_RGB2BGR)
+                        cam_img = np.transpose(cam_img[0], (1, 2, 0))    # 去批维, CHW → HWC
+                        cam_img = (cam_img * 255).astype(np.uint8)       # [0,1] 浮点 → 0-255 整数
+                        img_bgr = cv2.cvtColor(cam_img, cv2.COLOR_RGB2BGR)  # torch 帧是 RGB, cv2 要 BGR
                         if camera_matrix is not None and action_queue_endEffector_pose_4x4_list is not None:
+                            # camera_matrix = 相机内参 K(3x3), 拿不到则无法投影, 叠加禁用;
+                            # action_queue_endEffector_pose_4x4_list = 替换时由队列逐元素构建的
+                            #   计划显示位姿序列(基座系 4x4, 与队列逐下标对应), 没推理过则为 None
                             current_endEffector_pose_4x4 = _axisAngle_to_4x4(current_endEffector_pose_axisAngle)
+                            # 当前实测末端位姿的矩阵形式(基座系), 每拍已在 8b 由 FK 算好
                             M = viz_T_opt_cam @ np.linalg.inv(current_endEffector_pose_4x4)
-                            # 画剩余计划: 队列不删减, plan_idx 之前的是已执行 past;
-                            # PAUSED 冻结 plan_idx → 路径冻结常显(实时重锚不消失)。
+                            # 重锚变换: inv() 把"记录于替换时刻"的计划位姿搬进以当前实测末端为原点的
+                            # 坐标系——计划整体跟着臂走(臂动图移, 无需重新推理);
+                            # 再乘 viz_T_opt_cam(固定安装变换, URDF 读入) 转入相机光学系, 供内参投影。
                             first = max(plan_idx - 1, 0)
+                            # 画剩余计划: 队列不删减, plan_idx-1(0 基)之前的是已执行 past, 不画;
+                            # PAUSED 冻结 plan_idx → 路径冻结常显; 整块执行完 plan_idx 重置 1 → 全程重显。
                             pts3 = np.array([(M @ T)[:3, 3] for T in action_queue_endEffector_pose_4x4_list[first:]])
-                            if len(pts3):
+                            # 逐个计划位姿: 4x4 复合后取平移分量 → 该计划点在相机光学系下的 3D 坐标
+                            if len(pts3):                # 游标越过队尾时切片为空, 该拍不画(短暂空白)
                                 pts_2d = project_points_to_image(pts3, camera_matrix)
+                                # 3D 点经针孔模型(K)投影 → 图像 2D 像素坐标
                                 img_bgr = draw_trajectory_on_image(img_bgr, pts_2d)
-                        cv2.imshow(f"Piper: {cam_name}", img_bgr)
-                    cv2.waitKey(1)
+                                # 按队列顺序把 2D 点连成轨迹, 画在原图上
+                        cv2.imshow(f"Piper: {cam_name}", img_bgr)   # 显示(有叠加则画完再显示)
+                    cv2.waitKey(1)                       # 1ms 事件泵——刷新窗口且不阻塞控制循环
 
                 # ── 8f. PAUSED: arm holds pose, loop continues ───────────
                 # 异步等块(await_chunk)同样保持: 不写电机,拍照走,块到即续。
