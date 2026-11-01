@@ -1329,7 +1329,6 @@ def main():
                             action_queue_endEffector_pose_4x4_list = [_axisAngle_to_4x4(a) @ viz_T_cam_ee for a in action_queue]
                             plan_idx = 0
                             left = len(action_queue)
-                            chunk_rel_rot6d = np.asarray(chunk_rel_rot6d) if chunk_rel_rot6d is not None else None
                             chunk_rel_offset = executed
                             logger.info(
                                 "async chunk %d: infer %.0f ms, skipped %d, blended %d, queued %d",
