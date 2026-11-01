@@ -1095,7 +1095,7 @@ def main():
     chunk_id = 0
     chunk_ref_ee = None       # 7D EE pose that anchored the current chunk (T_anchor)
     chunk_rel = None          # raw per-step relative model output [T, D] for the current chunk
-    chunk_idx = 0             # position within the current chunk (advances per taken action)
+    chunk_rel_offset = 0      # queue[j] ↔ 新块第 chunk_rel_offset+j 行(融合/去头替换后偏移 executed; 同步填充为 0)
     # ee 链路(ee_pair)用: 上一控制拍的 EE 位姿,构造 (t-1, t) 观测对;
     # 首拍 None → 用当前位姿自配对(零速,与训练头样本约定一致)。
     prev_ee: np.ndarray | None = None
@@ -1326,7 +1326,7 @@ def main():
                             plan_idx = 1
                             left = len(action_queue)
                             chunk_rel = np.asarray(chunk_rel) if chunk_rel is not None else None
-                            chunk_idx = 0
+                            chunk_rel_offset = executed
                             logger.info(
                                 "async chunk %d: infer %.0f ms, skipped %d, blended %d, queued %d",
                                 chunk_id, infer_ms, skipped, overlap, len(action_queue),
@@ -1377,7 +1377,7 @@ def main():
                         plan_idx = 1
                         left = len(action_queue)
                         chunk_rel = pred_norm[0].detach().cpu().numpy()
-                        chunk_idx = 0
+                        chunk_rel_offset = 0
                         logger.info(f"Predicted chunk of {len(action_queue)} actions")
 
 
@@ -1400,9 +1400,12 @@ def main():
                 diag["action_abs"] = action_aa
                 diag["action_agg"] = action_aa
                 if action_aa is not None:
-                    if chunk_rel is not None and chunk_idx < len(chunk_rel):
-                        diag["action_rel"] = chunk_rel[chunk_idx]
-                    chunk_idx += 1
+                    # 队列位置 j(=plan_idx-1)持有的都是新块第 chunk_rel_offset+j 个动作
+                    # (融合段为新旧混合,其新成分是该行; 取行号随 plan_idx 走——
+                    #  暂停/IK失败拍不前进,重复取同一动作报同一行原始相对输出)。
+                    rel_row = chunk_rel_offset + (plan_idx - 1)
+                    if chunk_rel is not None and 0 <= rel_row < len(chunk_rel):
+                        diag["action_rel"] = chunk_rel[rel_row]
 
                 # ── 8e. Render viz with the freshly-computed overlay ─────
                 if not args.no_vis:
