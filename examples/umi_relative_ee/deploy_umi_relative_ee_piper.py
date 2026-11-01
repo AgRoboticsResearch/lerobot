@@ -142,26 +142,32 @@ _KEYMAP_HELP = """
 
 
 class KeyboardCommandHandler:
-    """Background-thread non-blocking keyboard reader.
+    """后台线程式非阻塞键盘读取器。
 
-    pynput.Listener pushes recognized keys onto a queue.Queue; the main loop
-    polls it via poll() each tick (microsecond cost). Unrecognized keys are
-    dropped silently. Safe to use as a context manager.
+    工作模型(生产者-消费者):
+      后台  pynput.Listener 是一个 daemon 线程, 钩住操作系统的全局键盘事件——
+            任何按键(哪怕焦点不在本程序任何窗口)都会触发 _on_press 回调;
+      识别  _normalize 只认 _KEY_MAP 里的 7 个键(q/r/s/./h/space/esc),
+            其余按键直接丢弃——随手敲键盘不会污染命令队列;
+      缓冲  认出的键名放入 queue.Queue(线程安全 FIFO, 自带跨线程锁),
+            生产者 = 监听线程, 消费者 = 控制主循环;
+      消费  主循环每拍 poll() 非阻塞取一个(微秒级, 不拖慢 30Hz 循环);
+            drain() 一次取空(长阻塞动作后清掉期间积压的按键)。
 
-    Why a thread over select(stdin): works whether or not an OpenCV window
-    has focus, and is independent of terminal focus. pynput is already a
-    LeRobot dependency (used by teleoperators/keyboard).
+    为什么用后台线程而不是读 stdin: 终端/OpenCV 窗口没有焦点时照样能收到
+    按键; pynput 本来就是 LeRobot 依赖(teleoperators/keyboard 在用)。
+    支持 with 上下文: __enter__ 启动监听, __exit__ 自动停止。
     """
 
     def __init__(self) -> None:
-        self._queue: queue.Queue[str] = queue.Queue()
+        self._queue: queue.Queue[str] = queue.Queue()   # 跨线程命令队列(线程自带锁)
         self._listener = None
         self._lock = threading.Lock()
 
     def connect(self) -> None:
         from pynput import keyboard as pk
-        self._listener = pk.Listener(on_press=self._on_press)
-        self._listener.daemon = True
+        self._listener = pk.Listener(on_press=self._on_press)   # 每次按键进回调一次
+        self._listener.daemon = True   # daemon 线程: 主进程退出时自动跟着死
         self._listener.start()
 
     def disconnect(self) -> None:
@@ -177,13 +183,16 @@ class KeyboardCommandHandler:
         self.disconnect()
 
     def _on_press(self, key) -> None:
+        # 监听线程侧回调: 每按一个键进这里一次(全局钩子, 与窗口焦点无关)
         name = self._normalize(key)
-        if name is not None:
+        if name is not None:           # 认识的键才入队, 其余静默丢弃
             self._queue.put(name)
 
     @staticmethod
     def _normalize(key) -> str | None:
-        # pynput passes either a KeyCode (printable) or a Key (special).
+        # pynput 传来的按键对象有两种: KeyCode(可打印字符, 有 .char 属性)
+        # 和 Key(特殊键如 space/esc, 有 .name 属性)。统一小写后查 _KEY_MAP
+        # 归一成命令名("dot"/"space"/"esc"...); 不认识的键返回 None(丢弃)。
         if hasattr(key, "char"):
             ch = (key.char or "").lower()
             return _KEY_MAP.get(ch)
@@ -193,6 +202,7 @@ class KeyboardCommandHandler:
 
     def poll(self) -> str | None:
         """Return the next queued key name, or None if empty. Non-blocking."""
+        # 主循环每拍调用: 非阻塞取队首; 队空(Empty 异常)返回 None → 本拍无按键
         try:
             return self._queue.get_nowait()
         except queue.Empty:
@@ -200,6 +210,7 @@ class KeyboardCommandHandler:
 
     def drain(self) -> list[str]:
         """Pop all pending keys (useful after a long blocking move)."""
+        # 循环 poll 直到取空: q/r 的阻塞移位(2-3s)期间积压的按键在这里一次清掉
         out = []
         while True:
             k = self.poll()
@@ -1142,15 +1153,19 @@ def main():
                 }
 
                 # ── 8a. Drain keyboard queue ────────────────────────────
-                key = kb.poll()
+                # 把这一拍之前积压的所有按键按按下顺序处理一遍(while 到队空)。
+                # 键只控制"臂执不执行"——推理永远在跑; 带 state 门(s 只在暂停时有效等)
+                # 防止非法状态切换; 后处理的键可以覆盖先处理键造成的状态。
+                key = kb.poll()                  # 非阻塞取第一个积压键; 队空为 None, 整段跳过
                 while key is not None:
                     if key == "esc":
-                        state = LoopState.SHUTDOWN
+                        state = LoopState.SHUTDOWN   # 退出主循环(下方 SHUTDOWN 检查处 break)
                         if prefetcher is not None:
-                            prefetcher.stop()
+                            prefetcher.stop()        # 连后台预取线程一起停
                         logger.info("ESC — graceful shutdown")
-                        break
+                        break                        # 结束本拍按键处理
                     elif key == "q":
+                        # q: 阻塞式回 START 位(move_to_pose 内部 sleep 2s), 期间臂不归循环管
                         logger.info("q — moving to START pose (control paused)")
                         move_to_pose(
                             piper, gripper, START_POSE_DEG,
@@ -1159,15 +1174,18 @@ def main():
                             duration=2.0, open_gripper=True,
                         )
                         resync_ik_safety(ik_pipeline, kinematics, piper)
-                        action_queue.clear()
-                        left = 0
-                        plan_idx = 1
-                        action_queue_endEffector_pose_4x4_list = None
+                        # 大幅移位后把 IK 求解器的安全起点重同步到实际关节——
+                        # 否则下一拍 IK 会从移位前的旧状态出发, 第一解可能跳变
+                        action_queue.clear()         # 以下四件套 = 旧计划整体作废:
+                        left = 0                     #   触发倒计时清零(悬停立即重新派发)
+                        plan_idx = 1                 #   游标回队首
+                        action_queue_endEffector_pose_4x4_list = None   # 叠加轨迹消失
                         if prefetcher is not None:
-                            prefetcher.invalidate()
+                            prefetcher.invalidate()  # 代数+1: 在途预取结果回来也不认(旧观测预测的)
                         state = LoopState.PAUSED
-                        kb.drain()
+                        kb.drain()                   # 清掉移位期间积压的按键, 避免回位后误触发
                     elif key == "r":
+                        # r: 与 q 完全同构, 只是目标换成 SAFE 位(3s)
                         logger.info("r — moving to SAFE pose (control paused)")
                         move_to_pose(
                             piper, gripper, SAFE_POSE_DEG,
@@ -1185,29 +1203,33 @@ def main():
                         state = LoopState.PAUSED
                         kb.drain()
                     elif key == "s" and state == LoopState.PAUSED:
-                        action_queue.clear()
-                        left = 0
+                        # s: 接管控制。状态门: 仅 PAUSED 有效(INFERENCE 下按 s 无效)
+                        action_queue.clear()         # 旧队列作废, 第一块以实测位姿重新锚定
+                        left = 0                     # 倒计时清零 → 本拍立即触发首次派发
                         plan_idx = 1
                         action_queue_endEffector_pose_4x4_list = None
                         if prefetcher is not None:
                             prefetcher.invalidate()
-                        state = LoopState.INFERENCE
+                        state = LoopState.INFERENCE  # 下一拍起进入执行分支(8g)
                         logger.info("s — control engaged (arm follows policy)")
                     elif key == "space" and state == LoopState.INFERENCE:
+                        # space: 暂停执行, 推理照跑——队列保留不删, 叠加常显,
+                        # left 照减 → 悬停刷新照常(这就是悬停常显的开关)
                         if prefetcher is not None:
-                            prefetcher.invalidate()
+                            prefetcher.invalidate()  # 在途结果作废: 恢复时以实测位姿重新锚定
                         state = LoopState.PAUSED
                         logger.info("space — control paused (arm holds pose, inference still runs)")
                     elif key == "dot" and state == LoopState.PAUSED:
+                        # .: 单块试跑——走同步推理路径(8d 的 else 分支), 执行完一块自动回暂停
                         action_queue.clear()
-                        single_chunk = True
+                        single_chunk = True          # 收尾处(8g 后)检测队尾并自动清零回 PAUSED
                         if prefetcher is not None:
                             prefetcher.invalidate()
                         state = LoopState.INFERENCE
                         logger.info(". — execute one chunk then re-pause")
                     elif key == "h":
-                        print(_KEYMAP_HELP)
-                    key = kb.poll()
+                        print(_KEYMAP_HELP)          # 纯打印帮助, 不改任何状态
+                    key = kb.poll()                  # 处理下一个积压键; 队空退出 while
 
                 if state == LoopState.SHUTDOWN:
                     break
@@ -1419,14 +1441,20 @@ def main():
                 # ── 8f. PAUSED: arm holds pose, loop continues ───────────
                 # 异步等块(await_chunk)同样保持: 不写电机,拍照走,块到即续。
                 if state == LoopState.PAUSED or action_pose_axisAngle is None:
+                    # 计算此前环节已经消耗的时间
                     elapsed = time.perf_counter() - t0
+                    # 在日志里记录本拍中完成各种计算所需要的时间
                     diag["work_ms"] = elapsed * 1000.0
+                    # 总时间不足 33ms 的情况下通过 sleep 补齐
                     if elapsed < 1.0 / args.fps:
                         time.sleep(1.0 / args.fps - elapsed)
+                    # 把当前这一拍的关键状态写成一行，追加到控制日志 CSV
                     log_tick()
+                    # 立即结束本轮循环体，跳过后面所有剩余语句，直接回到循环开头
                     continue
 
                 # ── 8g. INFERENCE: IK + write to motors ──────────────────
+                
                 action_dict = {
                     "ee.x": float(action_pose_axisAngle[0]),
                     "ee.y": float(action_pose_axisAngle[1]),
