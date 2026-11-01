@@ -1153,17 +1153,22 @@ def main():
                 }
 
                 # ── 8a. Drain keyboard queue ────────────────────────────
-                # 把这一拍之前积压的所有按键按按下顺序处理一遍(while 到队空)。
+                # 把这一拍之前积压的所有按键按按下顺序处理一遍(while 到队空)
                 # 键只控制"臂执不执行"——推理永远在跑; 带 state 门(s 只在暂停时有效等)
                 # 防止非法状态切换; 后处理的键可以覆盖先处理键造成的状态。
-                key = kb.poll()                  # 非阻塞取第一个积压键; 队空为 None, 整段跳过
+
+                # 非阻塞取第一个积压键; 队空为 None, 整段跳过
+                key = kb.poll()
+                # 存在按键事件的时候会进入循环，循环会把所有挤压的按键全部处理完，后按的会覆盖先按的                  
                 while key is not None:
+                    
                     if key == "esc":
                         state = LoopState.SHUTDOWN   # 退出主循环(下方 SHUTDOWN 检查处 break)
                         if prefetcher is not None:
                             prefetcher.stop()        # 连后台预取线程一起停
                         logger.info("ESC — graceful shutdown")
                         break                        # 结束本拍按键处理
+                    
                     elif key == "q":
                         # q: 阻塞式回 START 位(move_to_pose 内部 sleep 2s), 期间臂不归循环管
                         logger.info("q — moving to START pose (control paused)")
@@ -1184,6 +1189,7 @@ def main():
                             prefetcher.invalidate()  # 代数+1: 在途预取结果回来也不认(旧观测预测的)
                         state = LoopState.PAUSED
                         kb.drain()                   # 清掉移位期间积压的按键, 避免回位后误触发
+                    
                     elif key == "r":
                         # r: 与 q 完全同构, 只是目标换成 SAFE 位(3s)
                         logger.info("r — moving to SAFE pose (control paused)")
@@ -1202,8 +1208,11 @@ def main():
                             prefetcher.invalidate()
                         state = LoopState.PAUSED
                         kb.drain()
+
+                    # s：连续执行
+                    # 状态门: 仅 PAUSED 有效(INFERENCE 下按 s 无效)
                     elif key == "s" and state == LoopState.PAUSED:
-                        # s: 接管控制。状态门: 仅 PAUSED 有效(INFERENCE 下按 s 无效)
+
                         action_queue.clear()         # 旧队列作废, 第一块以实测位姿重新锚定
                         left = 0                     # 倒计时清零 → 本拍立即触发首次派发
                         plan_idx = 1
@@ -1212,13 +1221,15 @@ def main():
                             prefetcher.invalidate()
                         state = LoopState.INFERENCE  # 下一拍起进入执行分支(8g)
                         logger.info("s — control engaged (arm follows policy)")
+                    
+                    # 空格：暂停执行, 推理照跑——队列保留不删, 叠加常显
+                    # 状态门: 仅 INFERENCE 有效
                     elif key == "space" and state == LoopState.INFERENCE:
-                        # space: 暂停执行, 推理照跑——队列保留不删, 叠加常显,
-                        # left 照减 → 悬停刷新照常(这就是悬停常显的开关)
-                        if prefetcher is not None:
-                            prefetcher.invalidate()  # 在途结果作废: 恢复时以实测位姿重新锚定
+                        # 不 invalidate: 臂没有跳变, 在途结果锚定的位姿≈悬停位姿,
+                        # 到货照常融合/覆盖队列 = 一次立即的悬停刷新(那次推理不白算)
                         state = LoopState.PAUSED
                         logger.info("space — control paused (arm holds pose, inference still runs)")
+                    
                     elif key == "dot" and state == LoopState.PAUSED:
                         # .: 单块试跑——走同步推理路径(8d 的 else 分支), 执行完一块自动回暂停
                         action_queue.clear()
@@ -1227,9 +1238,12 @@ def main():
                             prefetcher.invalidate()
                         state = LoopState.INFERENCE
                         logger.info(". — execute one chunk then re-pause")
+                    
                     elif key == "h":
-                        print(_KEYMAP_HELP)          # 纯打印帮助, 不改任何状态
-                    key = kb.poll()                  # 处理下一个积压键; 队空退出 while
+                        print(_KEYMAP_HELP) # 纯打印帮助, 不改任何状态
+                    
+                    # 处理下一个积压键，如果队空则会在while条件检测的时候退出循环
+                    key = kb.poll()                  
 
                 if state == LoopState.SHUTDOWN:
                     break
