@@ -574,30 +574,6 @@ def resolve_camera_matrix(args, camera_matrix):
     return camera_matrix
 
 
-def blend_chunk_handoff(old_queue, new_actions, steps_skipped, blend_window):
-    """块接缝的线性斜坡融合(纯函数,便于离线单测)。
-
-    old_queue    : 旧块尚未执行的路标 [R, 7](下一个就执行第 0 个)
-    new_actions  : 新块绝对路标 [T, 7],第 0 帧是"派发拍之后的第一条命令"
-    steps_skipped: 派发→到达之间控制线程已经走过的拍数 k(新块前 k 帧已过期,丢弃)
-    blend_window : 固定融合窗口 W——旧队列前 W 步与新块对应帧线性混合,之后全用新块
-
-    返回接替旧队列的新命令流。权重: 第 i 步旧块权重 = (overlap−i)/(overlap+1),
-    即窗口起点几乎全旧、终点几乎全新,线性斜坡过渡。约束(用户定义):
-    派发时剩余步数 R 应 ≥ 推理走过的拍数 k + W,否则窗口自动缩短(降级不报错)。
-    """
-    overlap = min(len(old_queue), blend_window, max(0, len(new_actions) - steps_skipped))
-    blended = []
-    for i in range(overlap):
-        w_old = (overlap - i) / (overlap + 1)
-        blended.append(
-            w_old * np.asarray(old_queue[i], dtype=float)
-            + (1.0 - w_old) * np.asarray(new_actions[steps_skipped + i], dtype=float)
-        )
-    blended.extend(new_actions[steps_skipped + overlap:])
-    return blended
-
-
 class ChunkPrefetcher:
     """s 连续模式的异步预取推理器。
 
