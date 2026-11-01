@@ -1363,11 +1363,9 @@ def main():
                 # 已经取到了当前拍要发送的目标位姿（一个可被执行值/None）
                 if action_pose_axisAngle is not None:
                     # 队列位置 j(=plan_idx-1)持有的都是新块第 chunk_rel_offset+j 个动作
-                    # (融合段为新旧混合,其新成分是该行; 取行号随 plan_idx 走——
-                    #  暂停/IK失败拍不前进,重复取同一动作报同一行原始相对输出)。
+                    # (融合段为新旧混合,其新成分是该行; 取行号随 plan_idx 走,暂停/IK失败拍不前进,重复取同一动作报同一行原始相对输出)。
                     rel_row = chunk_rel_offset + (plan_idx - 1)
-                    if chunk_rel_rot6d is not None and 0 <= rel_row < len(chunk_rel_rot6d):
-                        diag["action_rel"] = chunk_rel_rot6d[rel_row]
+                    diag["action_rel"] = chunk_rel_rot6d[rel_row]
 
                 # ── 8e. Render viz with the freshly-computed overlay ─────
                 if not args.no_vis:
