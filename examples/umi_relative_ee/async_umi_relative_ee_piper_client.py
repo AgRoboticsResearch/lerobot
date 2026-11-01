@@ -59,7 +59,7 @@ try:
         START_POSE_DEG,
         KeyboardCommandHandler,
         LoopState,
-        ee_pose_from_fk,
+        endEffector_pose_axisAngle_from_fk,
         gripper_builtin_to_norm,
         gripper_external_to_norm,
         gripper_norm_to_builtin,
@@ -81,7 +81,7 @@ except ModuleNotFoundError:
         START_POSE_DEG,
         KeyboardCommandHandler,
         LoopState,
-        ee_pose_from_fk,
+        endEffector_pose_axisAngle_from_fk,
         gripper_builtin_to_norm,
         gripper_external_to_norm,
         gripper_norm_to_builtin,
@@ -655,24 +655,24 @@ def execute_ee_action(
       ee_action     np.ndarray(7,) | None — the popped absolute-EE target
       gripper       float | None — normalized gripper command (0..1)
     """
-    action_aa = action.numpy()
-    gripper_value = float(np.clip(action_aa[6], 0.0, 1.0)) if action_aa.shape == (7,) else None
-    if action_aa.shape != (7,) or not np.isfinite(action_aa).all():
+    action_pose_axisAngle = action.numpy()
+    gripper_value = float(np.clip(action_pose_axisAngle[6], 0.0, 1.0)) if action_pose_axisAngle.shape == (7,) else None
+    if action_pose_axisAngle.shape != (7,) or not np.isfinite(action_pose_axisAngle).all():
         logger.warning(
-            "Rejected invalid EE action: shape=%s finite=%s", action_aa.shape, np.isfinite(action_aa).all()
+            "Rejected invalid EE action: shape=%s finite=%s", action_pose_axisAngle.shape, np.isfinite(action_pose_axisAngle).all()
         )
         return {"ok": False, "skip_reason": "invalid_action", "joints_rad": None,
-                "ee_action": action_aa.copy() if action_aa.shape == (7,) else None,
+                "ee_action": action_pose_axisAngle.copy() if action_pose_axisAngle.shape == (7,) else None,
                 "gripper": gripper_value}
 
     action_dict = {
-        "ee.x": float(action_aa[0]),
-        "ee.y": float(action_aa[1]),
-        "ee.z": float(action_aa[2]),
-        "ee.wx": float(action_aa[3]),
-        "ee.wy": float(action_aa[4]),
-        "ee.wz": float(action_aa[5]),
-        "ee.gripper_pos": float(action_aa[6]),
+        "ee.x": float(action_pose_axisAngle[0]),
+        "ee.y": float(action_pose_axisAngle[1]),
+        "ee.z": float(action_pose_axisAngle[2]),
+        "ee.wx": float(action_pose_axisAngle[3]),
+        "ee.wy": float(action_pose_axisAngle[4]),
+        "ee.wz": float(action_pose_axisAngle[5]),
+        "ee.gripper_pos": float(action_pose_axisAngle[6]),
     }
     observation_dict = {f"{name}.pos": float(current_joints[index]) for index, name in enumerate(ARM_JOINTS)}
     try:
@@ -680,7 +680,7 @@ def execute_ee_action(
     except Exception as exc:
         logger.warning("IK rejected action: %s", exc)
         return {"ok": False, "skip_reason": "ik_failed", "joints_rad": None,
-                "ee_action": action_aa.copy(), "gripper": gripper_value}
+                "ee_action": action_pose_axisAngle.copy(), "gripper": gripper_value}
 
     joint_values = np.array([result.get(f"{name}.pos", 0.0) for name in ARM_JOINTS])
     piper.write_joints(joint_values)
@@ -694,7 +694,7 @@ def execute_ee_action(
     else:
         piper.write_gripper(gripper_norm_to_builtin(gripper_value))
     return {"ok": True, "skip_reason": None, "joints_rad": joint_values,
-            "ee_action": action_aa.copy(), "gripper": gripper_value}
+            "ee_action": action_pose_axisAngle.copy(), "gripper": gripper_value}
 
 
 def _run_dryrun(args: argparse.Namespace, action_buffer: ActionBuffer, policy_client: "UmiAsyncPolicyClient") -> None:
@@ -735,11 +735,11 @@ def _run_dryrun(args: argparse.Namespace, action_buffer: ActionBuffer, policy_cl
         logger.info("trajectory projection on: fx=%.1f cx=%.1f cy=%.1f", K[0, 0], K[0, 2], K[1, 2])
 
     # The core of dry-run: a FIXED state. prev == current == identity, every tick.
-    current_ee = np.array(
+    current_endEffector_pose_axisAngle = np.array(
         args.initial_state if args.initial_state else [0, 0, 0, 0, 0, 0, 0.5], dtype=np.float32
     )
-    previous_ee = current_ee.copy()
-    logger.info("DRY-RUN: fixed EE state=%s (no robot control)", np.round(current_ee, 3).tolist())
+    previous_endEffector_pose_axisAngle = current_endEffector_pose_axisAngle.copy()
+    logger.info("DRY-RUN: fixed EE state=%s (no robot control)", np.round(current_endEffector_pose_axisAngle, 3).tolist())
 
     save_mp4 = (not args.no_vis) and args.output_dir and not os.environ.get("DISPLAY")
     live_display = (not args.no_vis) and bool(os.environ.get("DISPLAY"))
@@ -776,7 +776,7 @@ def _run_dryrun(args: argparse.Namespace, action_buffer: ActionBuffer, policy_cl
                 observation_timestep = max(action_buffer.latest_action + 1, 0)
                 send_at = time.perf_counter()
                 sent = policy_client.send_observation(
-                    np.stack([previous_ee, current_ee]),  # fixed identity pair
+                    np.stack([previous_endEffector_pose_axisAngle, current_endEffector_pose_axisAngle]),  # fixed identity pair
                     images,
                     task=args.task,
                     timestep=observation_timestep,
@@ -811,10 +811,10 @@ def _run_dryrun(args: argparse.Namespace, action_buffer: ActionBuffer, policy_cl
                     if tip_kin is not None and K is not None:
                         queued = action_buffer.snapshot()
                         if queued:
-                            abs_actions = [qa.get_action().detach().cpu().numpy() for qa in queued]
+                            abs_actions_axisAngle = [qa.get_action().detach().cpu().numpy() for qa in queued]
                             poses = np.stack(
-                                [aa_pose_to_matrix(current_ee)]
-                                + [aa_pose_to_matrix(a) for a in abs_actions]
+                                [aa_pose_to_matrix(current_endEffector_pose_axisAngle)]
+                                + [aa_pose_to_matrix(a) for a in abs_actions_axisAngle]
                             )
                             px, py = project_future(poses, 0, K, tip_kin)
                             img_rgb = draw_traj_on_image(img_rgb, np.column_stack([px, py]), "pred")
@@ -824,7 +824,7 @@ def _run_dryrun(args: argparse.Namespace, action_buffer: ActionBuffer, policy_cl
                         f"DRY-RUN  {args.policy_type.upper()}  step {step}  "
                         f"queue={action_buffer.size()}  {elapsed_s:.1f}s",
                         _loop_telemetry(loop_dt),
-                        f"state={np.round(current_ee, 3).tolist()}",
+                        f"state={np.round(current_endEffector_pose_axisAngle, 3).tolist()}",
                     ]
                     if last_action is not None:
                         hud.append(f"last_action={np.round(last_action, 3).tolist()}")
@@ -1006,7 +1006,7 @@ def run(args: argparse.Namespace) -> None:
 
         print(_ASYNC_KEYMAP_HELP)
         logger.info("Loop state: PAUSED (press s to engage)")
-        previous_ee: np.ndarray | None = None
+        previous_endEffector_pose_axisAngle: np.ndarray | None = None
         state = LoopState.PAUSED
         force_request = False
         single_chunk = False
@@ -1075,7 +1075,7 @@ def run(args: argparse.Namespace) -> None:
                             open_gripper=True,
                         )
                         resync_ik_safety(ik_pipeline, kinematics, piper)
-                        previous_ee = None
+                        previous_endEffector_pose_axisAngle = None
                         keyboard.drain()
                     elif key == "r":
                         move_to_pose(
@@ -1089,7 +1089,7 @@ def run(args: argparse.Namespace) -> None:
                             open_gripper=True,
                         )
                         resync_ik_safety(ik_pipeline, kinematics, piper)
-                        previous_ee = None
+                        previous_endEffector_pose_axisAngle = None
                         keyboard.drain()
                     elif key == "s" and state == LoopState.PAUSED:
                         action_buffer.clear(reject_chunks_before=time.time())
@@ -1121,13 +1121,13 @@ def run(args: argparse.Namespace) -> None:
                 else:
                     gripper_norm = gripper_builtin_to_norm(piper.read_gripper())
                 gripper_norm = float(np.clip(gripper_norm, 0.0, 1.0))
-                current_ee = ee_pose_from_fk(
+                current_endEffector_pose_axisAngle = endEffector_pose_axisAngle_from_fk(
                     kinematics,
                     current_joints,
                     gripper_norm,
                 )
-                if previous_ee is None:
-                    previous_ee = current_ee.copy()
+                if previous_endEffector_pose_axisAngle is None:
+                    previous_endEffector_pose_axisAngle = current_endEffector_pose_axisAngle.copy()
 
                 images = {name: camera.read() for name, camera in cameras.items()}
 
@@ -1144,7 +1144,7 @@ def run(args: argparse.Namespace) -> None:
                         observation_timestep = max(action_buffer.latest_action + 1, 0)
                         send_at = time.perf_counter()
                         sent = policy_client.send_observation(
-                            np.stack([previous_ee, current_ee]),
+                            np.stack([previous_endEffector_pose_axisAngle, current_endEffector_pose_axisAngle]),
                             images,
                             task=args.task,
                             timestep=observation_timestep,
@@ -1197,7 +1197,7 @@ def run(args: argparse.Namespace) -> None:
                         )
                         if res["ee_action"] is not None:
                             diag["ee_delta_m"] = float(
-                                np.linalg.norm(res["ee_action"][:3] - current_ee[:3])
+                                np.linalg.norm(res["ee_action"][:3] - current_endEffector_pose_axisAngle[:3])
                             )
                         if res["joints_rad"] is not None:
                             diag["joint_delta_max_rad"] = float(
@@ -1213,7 +1213,7 @@ def run(args: argparse.Namespace) -> None:
                 else:
                     action_buffer.record_size()
 
-                previous_ee = current_ee.copy()
+                previous_endEffector_pose_axisAngle = current_endEffector_pose_axisAngle.copy()
 
                 if live_display or save_mp4:
                     for name, image in images.items():
@@ -1225,10 +1225,10 @@ def run(args: argparse.Namespace) -> None:
                         if tip_kin is not None and K is not None:
                             queued = action_buffer.snapshot()
                             if queued:
-                                abs_actions = [qa.get_action().detach().cpu().numpy() for qa in queued]
+                                abs_actions_axisAngle = [qa.get_action().detach().cpu().numpy() for qa in queued]
                                 poses = np.stack(
-                                    [aa_pose_to_matrix(current_ee)]
-                                    + [aa_pose_to_matrix(a) for a in abs_actions]
+                                    [aa_pose_to_matrix(current_endEffector_pose_axisAngle)]
+                                    + [aa_pose_to_matrix(a) for a in abs_actions_axisAngle]
                                 )
                                 px, py = project_future(poses, 0, K, tip_kin)
                                 img_rgb = draw_traj_on_image(img_rgb, np.column_stack([px, py]), "pred")
@@ -1240,7 +1240,7 @@ def run(args: argparse.Namespace) -> None:
                             _loop_telemetry(loop_dt),
                         ]
                         if last_action is not None:
-                            hud.append(f"state={np.round(current_ee, 3).tolist()}")
+                            hud.append(f"state={np.round(current_endEffector_pose_axisAngle, 3).tolist()}")
                             hud.append(f"last_action={np.round(last_action, 3).tolist()}")
                         if last_e2e_ms is not None:
                             hud.append(f"e2e~{last_e2e_ms:.0f}ms")
@@ -1300,7 +1300,7 @@ def run(args: argparse.Namespace) -> None:
                         joint_delta_max_rad=diag["joint_delta_max_rad"],
                         gripper=diag["gripper"],
                         action_ee=diag["action_ee"],
-                        current_ee=current_ee,
+                        current_endEffector_pose_axisAngle=current_endEffector_pose_axisAngle,
                         ik_joints_rad=diag["ik_joints_rad"],
                         current_joints_rad=current_joints,
                         e2e_ms=(last_e2e_ms if e2e_this_tick else None),

@@ -239,12 +239,12 @@ def gripper_builtin_to_norm(pos_mm: float) -> float:
     return (pos_mm - GRIPPER_OPEN_MM) / (GRIPPER_CLOSED_MM - GRIPPER_OPEN_MM)
 
 
-def ee_pose_from_fk(kinematics, joints_deg: np.ndarray, gripper_norm: float) -> np.ndarray:
+def endEffector_pose_axisAngle_from_fk(kinematics, joints_deg: np.ndarray, gripper_norm: float) -> np.ndarray:
     """当前 EE 位姿(7D): [x,y,z(基座系), wx,wy,wz(轴角旋转向量), gripper_norm]。"""
-    ee_T = kinematics.forward_kinematics(joints_deg)
-    pos = ee_T[:3, 3]
+    endEffector_pose_4x4 = kinematics.forward_kinematics(joints_deg)
+    pos = endEffector_pose_4x4[:3, 3]
     from scipy.spatial.transform import Rotation
-    rotvec = Rotation.from_matrix(ee_T[:3, :3]).as_rotvec()
+    rotvec = Rotation.from_matrix(endEffector_pose_4x4[:3, :3]).as_rotvec()
     return np.concatenate([pos, rotvec, [gripper_norm]]).astype(np.float32)
 
 
@@ -286,12 +286,12 @@ def resync_ik_safety(ik_pipeline, kinematics, piper):
     EE so the next action is compared to where the arm actually is.
     """
     current_joints = piper.read_joints()
-    ee_T = kinematics.forward_kinematics(current_joints)
-    ee_pos = ee_T[:3, 3].copy()
+    endEffector_pose_4x4 = kinematics.forward_kinematics(current_joints)
+    endEffector_pos = endEffector_pose_4x4[:3, 3].copy()
     for step in ik_pipeline.steps:
         if hasattr(step, "_last_pos"):
-            step._last_pos = ee_pos
-    logger.info(f"Resynced IK safety _last_pos to current EE pos: {np.round(ee_pos, 3)}")
+            step._last_pos = endEffector_pos
+    logger.info(f"Resynced IK safety _last_pos to current EE pos: {np.round(endEffector_pos, 3)}")
 
 
 # ---------------------------------------------------------------------------
@@ -328,7 +328,7 @@ def rot6d_to_matrix(action_10d: np.ndarray) -> np.ndarray:
     return T
 
 
-def _ee_action_to_4x4(action_7d: np.ndarray) -> np.ndarray:
+def _axisAngle_to_4x4(action_7d: np.ndarray) -> np.ndarray:
     """7D 绝对动作 (xyz + rotvec) → 4x4 位姿（基座系）。"""
     T = np.eye(4)
     R, _ = cv2.Rodrigues(np.asarray(action_7d[3:6], dtype=np.float64))
@@ -806,8 +806,8 @@ def run_dry_run(args):
 
             if chain_kind == "ee_pair":
                 pair = current_state if prev_state is None else prev_state
-                ee_pair = np.stack([pair, current_state]).astype(np.float32)
-                batch = {"observation.ee": torch.from_numpy(ee_pair).unsqueeze(0).to(device)}
+                endEffector_pose_pair_axisAngle = np.stack([pair, current_state]).astype(np.float32)
+                batch = {"observation.ee": torch.from_numpy(endEffector_pose_pair_axisAngle).unsqueeze(0).to(device)}
                 prev_state = current_state.copy()
             else:
                 state_tensor = torch.from_numpy(current_state).unsqueeze(0).to(device)
@@ -1070,12 +1070,12 @@ def main():
     action_queue = []
     # UMI relative-EE chunk provenance for the --log (anchor + raw relative per chunk).
     chunk_id = 0
-    chunk_ref_ee = None       # 7D EE pose that anchored the current chunk (T_anchor)
-    chunk_rel = None          # raw per-step relative model output [T, D] for the current chunk
+    chunk_ref_endEffector_pose_axisAngle = None       # 7D EE pose that anchored the current chunk (T_anchor)
+    chunk_rel_rot6d = None          # raw per-step relative model output [T, D] for the current chunk
     chunk_rel_offset = 0      # queue[j] ↔ 新块第 chunk_rel_offset+j 行(融合/去头替换后偏移 executed; 同步填充为 0)
     # ee 链路(ee_pair)用: 上一控制拍的 EE 位姿,构造 (t-1, t) 观测对;
     # 首拍 None → 用当前位姿自配对(零速,与训练头样本约定一致)。
-    prev_ee: np.ndarray | None = None
+    prev_endEffector_pose_axisAngle: np.ndarray | None = None
 
     logger.info(f"Starting control loop at {args.fps} Hz")
     print(_KEYMAP_HELP)
@@ -1119,9 +1119,9 @@ def main():
                                       # 仅真实执行(IK 成功写入电机)后 +1, 未执行下拍仍取同一个
             left = 0                  # 纯倒计时: 新队列整体替换时赋值为新队列长度, 此后每拍-1
                                       # (暂停也减), 只驱动预取触发——与队列剩余长度解耦
-            overlay_poses = None      # 最近一次推理的尖端位姿序列（基座系 4x4），叠加常显
+            overlay_poses_4x4 = None      # 最近一次推理的尖端位姿序列（基座系 4x4），叠加常显
             plan_idx_at_dispatch = 1
-            dispatch_anchor = None  # 异步预取: 派发拍锚定的实测 ee(结果还原与叠层用)
+            dispatch_anchor_pose_axisAngle = None  # 异步预取: 派发拍锚定的实测 ee(结果还原与叠层用)
             logger.info("Loop state: PAUSED (press s to engage control)")
 
             while args.num_steps == 0 or step_count < args.num_steps:
@@ -1158,7 +1158,7 @@ def main():
                         action_queue.clear()
                         left = 0
                         plan_idx = 1
-                        overlay_poses = None
+                        overlay_poses_4x4 = None
                         if prefetcher is not None:
                             prefetcher.invalidate()
                         state = LoopState.PAUSED
@@ -1175,7 +1175,7 @@ def main():
                         action_queue.clear()
                         left = 0
                         plan_idx = 1
-                        overlay_poses = None
+                        overlay_poses_4x4 = None
                         if prefetcher is not None:
                             prefetcher.invalidate()
                         state = LoopState.PAUSED
@@ -1184,7 +1184,7 @@ def main():
                         action_queue.clear()
                         left = 0
                         plan_idx = 1
-                        overlay_poses = None
+                        overlay_poses_4x4 = None
                         if prefetcher is not None:
                             prefetcher.invalidate()
                         state = LoopState.INFERENCE
@@ -1223,18 +1223,18 @@ def main():
                     gripper_norm = gripper_builtin_to_norm(grip_pos_mm)
                 gripper_norm = np.clip(gripper_norm, 0.0, 1.0)
 
-                current_ee_pose = ee_pose_from_fk(kinematics, current_joints, gripper_norm)
-                diag["current_ee"] = current_ee_pose
+                current_endEffector_pose_axisAngle = endEffector_pose_axisAngle_from_fk(kinematics, current_joints, gripper_norm)
+                diag["current_ee"] = current_endEffector_pose_axisAngle
                 diag["current_joints_rad"] = current_joints
                 if chain_kind == "ee_pair":
                     # 新链: 喂 (t-1, t) 两帧 ee 对;首拍自配对 = 零速。
                     # 注意自己带批维 [1,2,7](AddBatch 只处理 1D state/3D 图像)。
-                    pair = current_ee_pose if prev_ee is None else prev_ee
-                    ee_pair = np.stack([pair, current_ee_pose]).astype(np.float32)
-                    batch = {"observation.ee": torch.from_numpy(ee_pair).unsqueeze(0).to(device)}
-                    prev_ee = current_ee_pose.copy()
+                    pair = current_endEffector_pose_axisAngle if prev_endEffector_pose_axisAngle is None else prev_endEffector_pose_axisAngle
+                    endEffector_pose_pair_axisAngle = np.stack([pair, current_endEffector_pose_axisAngle]).astype(np.float32)
+                    batch = {"observation.ee": torch.from_numpy(endEffector_pose_pair_axisAngle).unsqueeze(0).to(device)}
+                    prev_endEffector_pose_axisAngle = current_endEffector_pose_axisAngle.copy()
                 else:
-                    state_tensor = torch.from_numpy(current_ee_pose).unsqueeze(0).to(device)
+                    state_tensor = torch.from_numpy(current_endEffector_pose_axisAngle).unsqueeze(0).to(device)
                     batch = {OBS_STATE: state_tensor}
                 add_policy_task(batch, policy, args.task)
 
@@ -1258,8 +1258,8 @@ def main():
                 if use_async:
                     result = prefetcher.poll()
                     if result is not None:
-                        gen, dispatch_tick, actions_aa, chunk_rel, infer_ms = result
-                        if gen == prefetcher.generation and actions_aa is not None:
+                        gen, dispatch_tick, action_chunk_pose_axisAngle, chunk_rel_rot6d, infer_ms = result
+                        if gen == prefetcher.generation and action_chunk_pose_axisAngle is not None:
                             # 融合对齐锚 = 派发以来真正写入电机的步数(executed)。
                             # 队列不删减 → 旧侧从当前应执行位取:
                             #   action_queue[plan_idx-1 : plan_idx-1+6] ⊕ 返回值去掉
@@ -1270,7 +1270,7 @@ def main():
                             remaining_old = len(action_queue) - (plan_idx - 1)
                             overlap = min(
                                 remaining_old, args.blend_window,
-                                max(0, len(actions_aa) - executed),
+                                max(0, len(action_chunk_pose_axisAngle) - executed),
                                 max(0, args.n_action_steps - executed),
                             )
                             if executed > 0 and remaining_old > 0:
@@ -1278,7 +1278,7 @@ def main():
                                 for i in range(overlap):
                                     w_old = (overlap - i) / (overlap + 1)
                                     old_t = np.asarray(action_queue[plan_idx - 1 + i], dtype=float)
-                                    new_t = np.asarray(actions_aa[executed + i], dtype=float)
+                                    new_t = np.asarray(action_chunk_pose_axisAngle[executed + i], dtype=float)
                                     blended.append(w_old * old_t + (1.0 - w_old) * new_t)
                                     if ctrl_log is not None:
                                         ctrl_log.log_merge(
@@ -1286,23 +1286,23 @@ def main():
                                             timestep=tick + 1 + i, chunk_id=chunk_id + 1,
                                             weight=1.0 - w_old,
                                             existing_abs=old_t, incoming_abs=new_t,
-                                            aggregated_abs=blended[-1], ref_ee=current_ee_pose,
+                                            aggregated_abs=blended[-1], ref_ee=current_endEffector_pose_axisAngle,
                                         )
                                 action_queue = blended + list(
-                                    actions_aa[executed + overlap:args.n_action_steps]
+                                    action_chunk_pose_axisAngle[executed + overlap:args.n_action_steps]
                                 )
                             else:
                                 action_queue = list(
-                                    actions_aa[executed:args.n_action_steps]
+                                    action_chunk_pose_axisAngle[executed:args.n_action_steps]
                                 )
                             chunk_id += 1
-                            chunk_ref_ee = (
-                                dispatch_anchor.copy() if dispatch_anchor is not None else current_ee_pose.copy()
+                            chunk_ref_endEffector_pose_axisAngle = (
+                                dispatch_anchor_pose_axisAngle.copy() if dispatch_anchor_pose_axisAngle is not None else current_endEffector_pose_axisAngle.copy()
                             )
-                            overlay_poses = [_ee_action_to_4x4(a) @ viz_T_cam_ee for a in action_queue]
+                            overlay_poses_4x4 = [_axisAngle_to_4x4(a) @ viz_T_cam_ee for a in action_queue]
                             plan_idx = 1
                             left = len(action_queue)
-                            chunk_rel = np.asarray(chunk_rel) if chunk_rel is not None else None
+                            chunk_rel_rot6d = np.asarray(chunk_rel_rot6d) if chunk_rel_rot6d is not None else None
                             chunk_rel_offset = executed
                             logger.info(
                                 "async chunk %d: infer %.0f ms, skipped %d, blended %d, queued %d",
@@ -1312,8 +1312,8 @@ def main():
                     # 悬停时维持 ~0.7s 一轮的重推理刷新(叠加常显)。
                     if (not single_chunk
                             and left <= args.prefetch_threshold):
-                        if prefetcher.dispatch(batch, tick, current_ee_pose.copy()) is not None:
-                            dispatch_anchor = current_ee_pose.copy()
+                        if prefetcher.dispatch(batch, tick, current_endEffector_pose_axisAngle.copy()) is not None:
+                            dispatch_anchor_pose_axisAngle = current_endEffector_pose_axisAngle.copy()
                             plan_idx_at_dispatch = plan_idx
                 else:
                     with torch.no_grad():
@@ -1333,27 +1333,27 @@ def main():
                             # 以当前实测 ee 为基准还原绝对 7D(取代旧链的后处理缓存)。
                             pred = to_umi_absolute_actions(
                                 pred.to(torch.float32),
-                                torch.from_numpy(current_ee_pose).unsqueeze(0).to(pred.device),
+                                torch.from_numpy(current_endEffector_pose_axisAngle).unsqueeze(0).to(pred.device),
                             )
 
-                        actions_aa = pred[0].cpu().numpy()
+                        action_chunk_pose_axisAngle = pred[0].cpu().numpy()
                         if step_count < 5:
                             logger.info(f"  Postprocessor output shape: {pred.shape}, dtype: {pred.dtype}")
-                            logger.info(f"  First action_aa: {actions_aa[0]}")
-                            logger.info(f"  Last action_aa:  {actions_aa[-1]}")
+                            logger.info(f"  First chunk action: {action_chunk_pose_axisAngle[0]}")
+                            logger.info(f"  Last chunk action:  {action_chunk_pose_axisAngle[-1]}")
                         action_queue = [
-                            actions_aa[i]
-                            for i in range(min(args.n_action_steps, len(actions_aa)))
+                            action_chunk_pose_axisAngle[i]
+                            for i in range(min(args.n_action_steps, len(action_chunk_pose_axisAngle)))
                         ]
                         # UMI chunk provenance for the --log: this chunk is anchored at the
-                        # current EE pose (current_ee_pose), and chunk_rel is its raw relative model
+                        # current EE pose (current_endEffector_pose_axisAngle), and chunk_rel_rot6d is its raw relative model
                         # output [T, D] (pred_norm, before the postprocessor made it absolute).
                         chunk_id += 1
-                        chunk_ref_ee = current_ee_pose.copy()
-                        overlay_poses = [_ee_action_to_4x4(a) @ viz_T_cam_ee for a in action_queue]
+                        chunk_ref_endEffector_pose_axisAngle = current_endEffector_pose_axisAngle.copy()
+                        overlay_poses_4x4 = [_axisAngle_to_4x4(a) @ viz_T_cam_ee for a in action_queue]
                         plan_idx = 1
                         left = len(action_queue)
-                        chunk_rel = pred_norm[0].detach().cpu().numpy()
+                        chunk_rel_rot6d = pred_norm[0].detach().cpu().numpy()
                         chunk_rel_offset = 0
                         logger.info(f"Predicted chunk of {len(action_queue)} actions")
 
@@ -1363,26 +1363,26 @@ def main():
                 # 异步模式下等预取结果时游标可能已越过队尾: 该拍不执行、不写电机,
                 # 手臂保持当前目标(与 PAUSED 同样的保持语义),等块到了继续。
                 if use_async and plan_idx - 1 >= len(action_queue):
-                    action_aa = None
+                    action_pose_axisAngle = None
                     diag["popped"] = False
                     diag["skip_reason"] = "await_chunk"
                 else:
-                    action_aa = action_queue[plan_idx - 1]
+                    action_pose_axisAngle = action_queue[plan_idx - 1]
                     diag["popped"] = True
-                diag["action_ee"] = action_aa
+                diag["action_ee"] = action_pose_axisAngle
                 # Per-tick chunk provenance: anchor + raw relative + the absolute target
                 # (SYNC replays one chunk verbatim, so pre-ensemble == executed).
                 diag["chunk_id"] = chunk_id
-                diag["chunk_ref_ee"] = chunk_ref_ee
-                diag["action_abs"] = action_aa
-                diag["action_agg"] = action_aa
-                if action_aa is not None:
+                diag["chunk_ref_ee"] = chunk_ref_endEffector_pose_axisAngle
+                diag["action_abs"] = action_pose_axisAngle
+                diag["action_agg"] = action_pose_axisAngle
+                if action_pose_axisAngle is not None:
                     # 队列位置 j(=plan_idx-1)持有的都是新块第 chunk_rel_offset+j 个动作
                     # (融合段为新旧混合,其新成分是该行; 取行号随 plan_idx 走——
                     #  暂停/IK失败拍不前进,重复取同一动作报同一行原始相对输出)。
                     rel_row = chunk_rel_offset + (plan_idx - 1)
-                    if chunk_rel is not None and 0 <= rel_row < len(chunk_rel):
-                        diag["action_rel"] = chunk_rel[rel_row]
+                    if chunk_rel_rot6d is not None and 0 <= rel_row < len(chunk_rel_rot6d):
+                        diag["action_rel"] = chunk_rel_rot6d[rel_row]
 
                 # ── 8e. Render viz with the freshly-computed overlay ─────
                 if not args.no_vis:
@@ -1391,13 +1391,13 @@ def main():
                         cam_img = np.transpose(cam_img[0], (1, 2, 0))
                         cam_img = (cam_img * 255).astype(np.uint8)
                         img_bgr = cv2.cvtColor(cam_img, cv2.COLOR_RGB2BGR)
-                        if camera_matrix is not None and overlay_poses is not None:
-                            F4 = _ee_action_to_4x4(current_ee_pose)
-                            M = viz_T_opt_cam @ np.linalg.inv(F4)
+                        if camera_matrix is not None and overlay_poses_4x4 is not None:
+                            current_pose_4x4 = _axisAngle_to_4x4(current_endEffector_pose_axisAngle)
+                            M = viz_T_opt_cam @ np.linalg.inv(current_pose_4x4)
                             # 画剩余计划: 队列不删减, plan_idx 之前的是已执行 past;
                             # PAUSED 冻结 plan_idx → 路径冻结常显(实时重锚不消失)。
                             first = max(plan_idx - 1, 0)
-                            pts3 = np.array([(M @ T)[:3, 3] for T in overlay_poses[first:]])
+                            pts3 = np.array([(M @ T)[:3, 3] for T in overlay_poses_4x4[first:]])
                             if len(pts3):
                                 pts_2d = project_points_to_image(pts3, camera_matrix)
                                 img_bgr = draw_trajectory_on_image(img_bgr, pts_2d)
@@ -1406,7 +1406,7 @@ def main():
 
                 # ── 8f. PAUSED: arm holds pose, loop continues ───────────
                 # 异步等块(await_chunk)同样保持: 不写电机,拍照走,块到即续。
-                if state == LoopState.PAUSED or action_aa is None:
+                if state == LoopState.PAUSED or action_pose_axisAngle is None:
                     elapsed = time.perf_counter() - t0
                     diag["work_ms"] = elapsed * 1000.0
                     if elapsed < 1.0 / args.fps:
@@ -1416,13 +1416,13 @@ def main():
 
                 # ── 8g. INFERENCE: IK + write to motors ──────────────────
                 action_dict = {
-                    "ee.x": float(action_aa[0]),
-                    "ee.y": float(action_aa[1]),
-                    "ee.z": float(action_aa[2]),
-                    "ee.wx": float(action_aa[3]),
-                    "ee.wy": float(action_aa[4]),
-                    "ee.wz": float(action_aa[5]),
-                    "ee.gripper_pos": float(action_aa[6]),
+                    "ee.x": float(action_pose_axisAngle[0]),
+                    "ee.y": float(action_pose_axisAngle[1]),
+                    "ee.z": float(action_pose_axisAngle[2]),
+                    "ee.wx": float(action_pose_axisAngle[3]),
+                    "ee.wy": float(action_pose_axisAngle[4]),
+                    "ee.wz": float(action_pose_axisAngle[5]),
+                    "ee.gripper_pos": float(action_pose_axisAngle[6]),
                 }
                 observation_dict = {
                     f"{name}.pos": float(current_joints[i])
@@ -1431,8 +1431,8 @@ def main():
 
                 if step_count < 5 or step_count % 100 == 0:
                     logger.info(
-                        f"  action_aa: [{action_aa[0]:.4f}, {action_aa[1]:.4f}, {action_aa[2]:.4f}, "
-                        f"{action_aa[3]:.4f}, {action_aa[4]:.4f}, {action_aa[5]:.4f}, grip={action_aa[6]:.3f}]"
+                        f"  action: [{action_pose_axisAngle[0]:.4f}, {action_pose_axisAngle[1]:.4f}, {action_pose_axisAngle[2]:.4f}, "
+                        f"{action_pose_axisAngle[3]:.4f}, {action_pose_axisAngle[4]:.4f}, {action_pose_axisAngle[5]:.4f}, grip={action_pose_axisAngle[6]:.3f}]"
                     )
                     logger.info(f"  current_joints: {current_joints}")
 
@@ -1453,7 +1453,7 @@ def main():
                         logger.info(f"  joint delta: {joint_values - current_joints}")
                     piper.write_joints(joint_values)
 
-                    gripper_value = float(action_aa[6])
+                    gripper_value = float(action_pose_axisAngle[6])
                     if gripper is not None:
                         kp, kd, pos_rad = gripper_norm_to_external(
                             gripper_value, args.gripper_kp, args.gripper_kd
@@ -1466,7 +1466,7 @@ def main():
                     diag.update(
                         ik_ok=True, skip_reason=None, ik_joints_rad=joint_values,
                         gripper=gripper_value,
-                        ee_delta_m=float(np.linalg.norm(action_aa[:3] - current_ee_pose[:3])),
+                        ee_delta_m=float(np.linalg.norm(action_pose_axisAngle[:3] - current_endEffector_pose_axisAngle[:3])),
                         joint_delta_max_rad=float(np.max(np.abs(joint_values - current_joints))),
                     )
                     plan_idx += 1  # 该动作已真正写入电机——融合对齐锚前进
@@ -1493,7 +1493,7 @@ def main():
 
                 if step_count % 100 == 0:
                     logger.info(
-                        f"Step {step_count}: EE pos [{current_ee_pose[0]:.3f}, {current_ee_pose[1]:.3f}, {current_ee_pose[2]:.3f}]"
+                        f"Step {step_count}: EE pos [{current_endEffector_pose_axisAngle[0]:.3f}, {current_endEffector_pose_axisAngle[1]:.3f}, {current_endEffector_pose_axisAngle[2]:.3f}]"
                     )
 
     except KeyboardInterrupt:
