@@ -258,12 +258,8 @@ def move_to_pose(piper, gripper, target_deg, *, label, gripper_kp=0.0, gripper_k
     """
     logger.info(f"Moving to {label} pose: {target_deg}")
     piper.write_joints(target_deg)
-    if gripper is not None:
-        if open_gripper:
-            gripper.send_command(kp=gripper_kp, kd=gripper_kd, position=0.0)
-    else:
-        if open_gripper:
-            piper.write_gripper(GRIPPER_OPEN_MM)
+    if gripper is not None and open_gripper:
+        gripper.send_command(kp=gripper_kp, kd=gripper_kd, position=0.0)
     time.sleep(duration)
 
 
@@ -675,8 +671,8 @@ def parse_args():
         "--gripper_type",
         type=str,
         default="external",
-        choices=["external", "builtin"],
-        help="external (DM4310 serial) or builtin (PiperInterface)",
+        choices=["external"],
+        help="external (DM4310 serial) — builtin Piper gripper path removed (不使用原厂夹爪)",
     )
     parser.add_argument("--cameras", type=str, default=None,
                         help='YAML camera config. serial_number_or_name auto-detected if omitted. e.g. "{camera: {type: intelrealsense, fps: 30, width: 640, height: 480}}"')
@@ -1052,8 +1048,6 @@ def main():
         piper.write_joints(HOME_POSE_DEG)
         if gripper is not None:
             gripper.send_command(kp=args.gripper_kp, kd=args.gripper_kd, position=0.0)
-        else:
-            piper.write_gripper(GRIPPER_OPEN_MM)
         time.sleep(3.0)
         # Flush camera frames
         for cam_name, camera in cameras.items():
@@ -1220,8 +1214,8 @@ def main():
                     grip_pos_rad = gripper.position
                     gripper_norm = gripper_external_to_norm(grip_pos_rad)
                 else:
-                    grip_pos_mm = piper.read_gripper()
-                    gripper_norm = gripper_builtin_to_norm(grip_pos_mm)
+                    # 不使用原厂夹爪: 无外置夹爪时(连接失败回退) FK/观测开度取 0.0
+                    gripper_norm = 0.0
                 gripper_norm = np.clip(gripper_norm, 0.0, 1.0)
 
                 current_endEffector_pose_axisAngle = endEffector_pose_axisAngle_from_fk(kinematics, current_joints, gripper_norm)
@@ -1460,9 +1454,6 @@ def main():
                             gripper_value, args.gripper_kp, args.gripper_kd
                         )
                         gripper.send_command(kp=kp, kd=kd, position=pos_rad)
-                    else:
-                        pos_mm = gripper_norm_to_builtin(gripper_value)
-                        piper.write_gripper(pos_mm)
 
                     diag.update(
                         ik_ok=True, skip_reason=None, ik_joints_rad=joint_values,
