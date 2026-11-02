@@ -1131,8 +1131,6 @@ def main():
                                       # 仅真实执行(IK 成功写入电机)后 +1, 未执行下拍仍取同一个
             left = 0                  # 纯倒计时: 新队列整体替换时赋值为新队列长度, 此后每拍-1
                                       # (暂停也减), 只驱动预取触发——与队列剩余长度解耦
-            action_queue_endEffector_pose_4x4_list = None      # 队列各位姿的显示位姿序列(基座系 4x4)——每次队列替换时随队列整条重建,
-                                                                # 与 action_queue 逐下标对应; 叠加常显
             plan_idx_at_dispatch = 0
             dispatch_anchor_pose_axisAngle = None  # 异步预取: 派发拍锚定的实测 ee(结果还原与叠层用)
             logger.info("Loop state: PAUSED (press s to engage control)")
@@ -1179,10 +1177,9 @@ def main():
                         resync_ik_safety(ik_pipeline, kinematics, piper)
                         # 大幅移位后把 IK 求解器的安全起点重同步到实际关节——
                         # 否则下一拍 IK 会从移位前的旧状态出发, 第一解可能跳变
-                        action_queue.clear()         # 以下四件套 = 旧计划整体作废:
+                        action_queue.clear()         # 以下三件套 = 旧计划整体作废:
                         left = 0                     #   触发倒计时清零(悬停立即重新派发)
                         plan_idx = 0                 #   游标回队首
-                        action_queue_endEffector_pose_4x4_list = None   # 叠加轨迹消失
                         if prefetcher is not None:
                             prefetcher.invalidate()  # 代数+1: 在途预取结果回来也不认(旧观测预测的)
                         state = LoopState.PAUSED
@@ -1201,7 +1198,6 @@ def main():
                         action_queue.clear()
                         left = 0
                         plan_idx = 0
-                        action_queue_endEffector_pose_4x4_list = None
                         if prefetcher is not None:
                             prefetcher.invalidate()
                         state = LoopState.PAUSED
@@ -1214,7 +1210,6 @@ def main():
                         action_queue.clear()         # 旧队列作废, 第一块以实测位姿重新锚定
                         left = 0                     # 倒计时清零 → 本拍立即触发首次派发
                         plan_idx = 0
-                        action_queue_endEffector_pose_4x4_list = None
                         if prefetcher is not None:
                             prefetcher.invalidate()
                         state = LoopState.INFERENCE  # 下一拍起进入执行分支(8g)
@@ -1287,9 +1282,9 @@ def main():
                     )
 
                 # ── 8d. 推理调度 ──
-                use_async = prefetcher is not None and not single_chunk
-                # 异步模式(ee_pair 链 + 未 --sync_infer): 所有推理走后台线程。
-                if use_async:
+                use_async = prefetcher is not None and not single_chunk # 预推理器存在 异步推理一定是有融合的
+                
+                if use_async: # 异步模式(ee_pair 链 + 未 --sync_infer): 所有推理走后台线程。
                     result = prefetcher.poll()
                     if result is not None:
                         gen, action_chunk_pose_axisAngle, chunk_rel_rot6d, infer_ms = result
@@ -1332,11 +1327,6 @@ def main():
                             # 最终的动作块 = 合并部分 + 新块的剩余部分
                             action_queue = blended + list(action_chunk_pose_axisAngle[executed + overlap:args.n_action_steps])
 
-                            # 钳口中点的6D位姿（机械臂基座系），矩阵形式
-                            # 放到可视化那一步来做会更好，这样更加清晰，放在这里有点突兀
-                            action_queue_endEffector_pose_4x4_list = [_axisAngle_to_4x4(a) @ viz_T_cam_ee for a in action_queue]
-                            
-                            
                             plan_idx = 0 # 新队列到了，游标重置
                             left = len(action_queue) # 新队列到了，计数器重置
                             chunk_rel_offset = executed # 一个后续写日志需要用到的数，比较突兀
@@ -1345,15 +1335,14 @@ def main():
                                 chunk_id, infer_ms, executed, overlap, len(action_queue))
 
                     # 查计数器判断是否需要进行预推理
-                    # (本块在 if use_async 内, single_chunk 已被排除, 无需重复判断)
                     if left <= args.prefetch_threshold:
+                        # 尝试派发，如果此时没有在途推理，那么就会受理这次派发，会返回非零值，此时记录锚定的位姿和游标的值
                         if prefetcher.dispatch(batch, current_endEffector_pose_axisAngle.copy()) is not None:
                             dispatch_anchor_pose_axisAngle = current_endEffector_pose_axisAngle.copy()
                             plan_idx_at_dispatch = plan_idx
-                
-                # 同步模式(旧链 / single_chunk `.` / --sync_infer): 原路径,
-                # 队列空时现场推理(每拍 retain 同帧相对状态的原语义不变)。
-                else:
+            
+                else: # 同步模式(旧链 / single_chunk `.` / --sync_infer)
+                    
                     with torch.no_grad():
                         processed = preprocessor(batch)
 
@@ -1388,7 +1377,6 @@ def main():
                         # output [T, D] (pred_norm, before the postprocessor made it absolute).
                         chunk_id += 1
                         chunk_ref_endEffector_pose_axisAngle = current_endEffector_pose_axisAngle.copy()
-                        action_queue_endEffector_pose_4x4_list = [_axisAngle_to_4x4(a) @ viz_T_cam_ee for a in action_queue]
                         plan_idx = 0
                         left = len(action_queue)
                         chunk_rel_rot6d = pred_norm[0].detach().cpu().numpy()
@@ -1432,10 +1420,8 @@ def main():
                     cam_img = (cam_img * 255).astype(np.uint8)       # [0,1] 浮点 → 0-255 整数
                     img_bgr = cv2.cvtColor(cam_img, cv2.COLOR_RGB2BGR)  # torch 帧是 RGB, cv2 要 BGR
 
-                    # camera_matrix = 相机内参 K(3x3), 拿不到则无法投影, 叠加禁用;
-                    # action_queue_endEffector_pose_4x4_list = 当前维护的目标动作队列
-                    # 需要这俩都存在才能做轨迹投影
-                    if camera_matrix is not None and action_queue_endEffector_pose_4x4_list is not None:
+                    # camera_matrix = 相机内参 K(3x3), 拿不到则无法投影, 叠加禁用
+                    if camera_matrix is not None:
 
                         # 计算当前相机位姿（矩阵形式）（准确来说应该是末段执行器位姿，但是在我们的链路中，末端执行器位姿就是相机位姿）
                         # current_endEffector_pose_axisAngle 已在 8b 由 FK 算好
@@ -1445,10 +1431,15 @@ def main():
                         M = viz_T_opt_cam @ np.linalg.inv(current_endEffector_pose_4x4)
                         # 把"记录于替换时刻"的计划位姿搬进以当前实测末端为原点的坐标系;
                         # 再乘 viz_T_opt_cam(固定安装变换, URDF 读入) 转入相机光学系, 供内参投影。
+                        # 钳口中点位姿序列(基座系 4x4): 队列存的是相机位姿(管线的 ee=cam),
+                        # 逐个经安装变换 viz_T_cam_ee 换算成钳口中心位姿, 与队列逐下标对应;
+                        # 队列不删减且是唯一真值 → 每拍在此现算, 不另设快照变量
+                        gripperCenter_pose_4x4_list = [_axisAngle_to_4x4(a) @ viz_T_cam_ee for a in action_queue]
                         first = plan_idx
                         # 画剩余计划: 队列不删减, plan_idx 之前的是已执行 past, 不画;
-                        # PAUSED 冻结 plan_idx → 路径冻结常显; 整块执行完 plan_idx 重置 0 → 全程重显。
-                        pts3 = np.array([(M @ T)[:3, 3] for T in action_queue_endEffector_pose_4x4_list[first:]])
+                        # PAUSED 冻结 plan_idx → 路径冻结常显; 队列被清空(./q/r/s)时无可画,
+                        # 下一块到来即重显。
+                        pts3 = np.array([(M @ T)[:3, 3] for T in gripperCenter_pose_4x4_list[first:]])
                         # 逐个计划位姿: 4x4 复合后取平移分量 → 该计划点在相机光学系下的 3D 坐标
                         if len(pts3): # 游标越过队尾时切片为空, 该拍不画(短暂空白)
                             pts_2d = project_points_to_image(pts3, camera_matrix)
