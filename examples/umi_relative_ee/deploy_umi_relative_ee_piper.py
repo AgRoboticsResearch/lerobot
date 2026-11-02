@@ -1333,18 +1333,20 @@ def main():
                             action_queue = blended + list(action_chunk_pose_axisAngle[executed + overlap:args.n_action_steps])
 
                             # 钳口中点的6D位姿（机械臂基座系），矩阵形式
+                            # 放到可视化那一步来做会更好，这样更加清晰，放在这里有点突兀
                             action_queue_endEffector_pose_4x4_list = [_axisAngle_to_4x4(a) @ viz_T_cam_ee for a in action_queue]
-                            plan_idx = 0
-                            left = len(action_queue)
-                            chunk_rel_offset = executed
-                            logger.info(
+                            
+                            
+                            plan_idx = 0 # 新队列到了，游标重置
+                            left = len(action_queue) # 新队列到了，计数器重置
+                            chunk_rel_offset = executed # 一个后续写日志需要用到的数，比较突兀
+                            logger.info( # 终端打印本次异步推理后融合的结果
                                 "async chunk %d: infer %.0f ms, skipped %d, blended %d, queued %d",
-                                chunk_id, infer_ms, executed, overlap, len(action_queue),
-                            )
-                    # 预取触发: 纯倒计时 left ≤ 阈值(暂停也每拍-1),
-                    # 悬停时维持 ~0.7s 一轮的重推理刷新(叠加常显)。
-                    if (not single_chunk
-                            and left <= args.prefetch_threshold):
+                                chunk_id, infer_ms, executed, overlap, len(action_queue))
+
+                    # 查计数器判断是否需要进行预推理
+                    # (本块在 if use_async 内, single_chunk 已被排除, 无需重复判断)
+                    if left <= args.prefetch_threshold:
                         if prefetcher.dispatch(batch, current_endEffector_pose_axisAngle.copy()) is not None:
                             dispatch_anchor_pose_axisAngle = current_endEffector_pose_axisAngle.copy()
                             plan_idx_at_dispatch = plan_idx
