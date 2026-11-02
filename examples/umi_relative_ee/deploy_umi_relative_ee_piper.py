@@ -1295,6 +1295,10 @@ def main():
                         gen, action_chunk_pose_axisAngle, chunk_rel_rot6d, infer_ms = result
                         if gen == prefetcher.generation and action_chunk_pose_axisAngle is not None:
                             chunk_id += 1            # 新块转正——融合日志与后续 diag 都用这个编号
+                            # 本块锚定的派发拍位姿——仅进日志溯源(chunk_ref_ee 列), 不参与控制。
+                            # 异步路径必然存在: 能收到结果 ⟹ 之前成功派发过 ⟹ 锚已存在, 不设回退
+                            # (若不变量被破坏, 这里响亮崩溃好过写一条假溯源)。
+                            chunk_ref_endEffector_pose_axisAngle = dispatch_anchor_pose_axisAngle.copy()
                             # 融合对齐锚 = 派发以来真正写入电机的步数(executed)。
                             # 队列不删减 → 旧侧从当前应执行位取:
                             #   action_queue[plan_idx : plan_idx+6] ⊕ 返回值去掉
@@ -1302,27 +1306,32 @@ def main():
                             executed = max(plan_idx - plan_idx_at_dispatch, 0)
                             remaining_old = len(action_queue) - plan_idx
                             overlap = min(remaining_old, args.blend_window)
+
+                            # 开始处理新块和旧块的合并
                             blended = []
                             for i in range(overlap):
                                 w_old = (overlap - i) / (overlap + 1)
                                 old_t = np.asarray(action_queue[plan_idx + i], dtype=float)
                                 new_t = np.asarray(action_chunk_pose_axisAngle[executed + i], dtype=float)
                                 blended.append(w_old * old_t + (1.0 - w_old) * new_t)
+                                
+                                # ctrl_log 是自己写的一个日志记录工具，使用 log_merge 方法来记录新旧块融合的过程
                                 if ctrl_log is not None:
                                     ctrl_log.log_merge(
-                                        step=step_count, tick=tick,
-                                        timestep=tick + 1 + i, chunk_id=chunk_id,
-                                        weight=1.0 - w_old,
-                                        existing_abs=old_t, incoming_abs=new_t,
-                                        aggregated_abs=blended[-1], ref_ee=current_endEffector_pose_axisAngle,
+                                        step=step_count, # 记录执行融合的是整个执行过程实际走的第几步
+                                        tick=tick, # 记录执行融合的是自启动以来的第几拍
+                                        timestep=executed + i, # 被融合的是推理返回值中的第几个动作（0基）
+                                        chunk_id=chunk_id, # 记录用于融合的动作块是第几个被推理出来的动作块
+                                        weight=1.0 - w_old, # 记录新块动作在融合中的权重
+                                        existing_abs=old_t, # 记录融合时旧块的值
+                                        incoming_abs=new_t, # 记录融合时新块的值
+                                        aggregated_abs=blended[-1], # 记录融合后写入新队列的值
+                                        ref_ee=chunk_ref_endEffector_pose_axisAngle, # 记录新块的参考锚位姿(派发拍实测)
                                     )
-                            action_queue = blended + list(
-                                action_chunk_pose_axisAngle[executed + overlap:args.n_action_steps]
-                            )
-                            # 本块锚定的派发拍位姿——仅进日志溯源(chunk_ref_ee 列), 不参与控制。
-                            # 异步路径必有钱: 能收到结果 ⟹ 之前成功派发过 ⟹ 锚已存在, 不设回退
-                            # (若不变量被破坏, 这里响亮崩溃好过写一条假溯源)。
-                            chunk_ref_endEffector_pose_axisAngle = dispatch_anchor_pose_axisAngle.copy()
+                            
+                            # 最终的动作块 = 合并部分 + 新块的剩余部分
+                            action_queue = blended + list(action_chunk_pose_axisAngle[executed + overlap:args.n_action_steps])
+
                             # 钳口中点的6D位姿（机械臂基座系），矩阵形式
                             action_queue_endEffector_pose_4x4_list = [_axisAngle_to_4x4(a) @ viz_T_cam_ee for a in action_queue]
                             plan_idx = 0
@@ -1413,6 +1422,7 @@ def main():
                 # 可视化: 显示当前相机画面, 并把"剩余计划轨迹"投影到图上
                 # 单相机设计: 投影数学只对一路腕部相机成立, 直接用启动时定好的 viz_cam_name
                 if not args.no_vis: # 命令行 --no_vis 无头模式, 整段跳过
+                    
                     cam_name = viz_cam_name
                     # 取 8c 存入 batch 的原始帧: [1,C,H,W] float 0-1 RGB
                     cam_img = batch[f"observation.images.{cam_name}"].cpu().numpy()

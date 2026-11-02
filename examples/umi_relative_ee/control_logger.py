@@ -151,15 +151,16 @@ class ControlLogger:
         self._fh_file.flush()  # OS cache — survives SIGKILL, no fsync cost
 
     def log_merge(self, **fields) -> None:
-        """Record one temporal-ensemble blend (async only).
+        """Record one blend step between the incoming chunk and the old queue.
 
-        Called by ``ActionBuffer.merge`` for every timestep where an incoming
-        chunk overlaps an already-queued absolute target. ``existing_abs`` is the
-        target already in the queue (from a prior chunk), ``incoming_abs`` +
-        ``ref_ee`` come from the new chunk, ``weight`` is the blend weight, and
-        ``aggregated_abs`` is the resulting target stored back. Inspecting these
-        confirms the ensemble averages ABSOLUTE targets (same base frame), not
-        relative ΔT's averaged directly.
+        Called from the control loop's arrival handler for every overlapped
+        timestep where the incoming chunk is linearly blended with the old
+        queue's remaining plan. ``existing_abs`` is the old queue's absolute
+        target, ``incoming_abs`` the new chunk's, ``ref_ee`` the incoming
+        chunk's anchor (the dispatch-tick measured EE), ``weight`` the new
+        chunk's blend weight, and ``aggregated_abs`` the resulting target
+        stored into the queue. Inspecting these confirms the blend averages
+        ABSOLUTE targets (same base frame), not relative ΔT's.
         """
         if self._loop_t0 is None:
             return
