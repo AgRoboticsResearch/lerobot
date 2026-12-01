@@ -42,6 +42,7 @@ if TYPE_CHECKING or _diffusers_available:
 else:
     DDIMScheduler = None
 
+from ..dinov3_backbone import DinoV3Backbone
 from ..flow_matching import integrate_flow_matching, reduce_flow_matching_loss
 from ..pretrained import PreTrainedPolicy
 from .configuration_act import ACTConfig
@@ -446,36 +447,53 @@ class ACT(nn.Module):
 
         # Backbone for image feature extraction.
         if self.config.image_features:
-            backbone_model = getattr(torchvision.models, config.vision_backbone)(
-                replace_stride_with_dilation=[False, False, config.replace_final_stride_with_dilation],
-                weights=config.pretrained_backbone_weights,
-                norm_layer=FrozenBatchNorm2d,
-            )
-            # Note: The assumption here is that we are using a ResNet model (and hence layer4 is the final
-            # feature map).
-            # Note: The forward method of this returns a dict: {"feature_map": output}.
-            self.backbone = IntermediateLayerGetter(backbone_model, return_layers={"layer4": "feature_map"})
-            if config.consecutive_frames > 1:
-                # Widen conv1 for channel-stacked frame histories. `IntermediateLayerGetter`
-                # holds module references, so the swap must go through `self.backbone`
-                # itself (reassigning `backbone_model.conv1` here would be a silent no-op).
-                # Inflate the pretrained filters by tiling x (1 / consecutive_frames) so
-                # that with identical frames the pre-BN activation exactly matches the
-                # pretrained statistics (FrozenBatchNorm2d running stats are frozen).
-                old_conv1 = self.backbone["conv1"]
-                wide_conv1 = nn.Conv2d(
-                    old_conv1.in_channels * config.consecutive_frames,
-                    old_conv1.out_channels,
-                    kernel_size=old_conv1.kernel_size,
-                    stride=old_conv1.stride,
-                    padding=old_conv1.padding,
-                    bias=old_conv1.bias is not None,
+            if config.uses_dinov3_backbone:
+                self.backbone = DinoV3Backbone(
+                    model_name=config.vision_backbone,
+                    pretrained=config.dinov3_pretrained,
+                    image_size=tuple(config.dinov3_image_size),
+                    freeze=config.freeze_vision_backbone,
+                    crop_ratio=config.dinov3_crop_ratio,
                 )
-                with torch.no_grad():
-                    wide_conv1.weight.copy_(
-                        old_conv1.weight.repeat(1, config.consecutive_frames, 1, 1) / config.consecutive_frames
+                backbone_out_channels = self.backbone.out_channels
+            else:
+                backbone_model = getattr(torchvision.models, config.vision_backbone)(
+                    replace_stride_with_dilation=[False, False, config.replace_final_stride_with_dilation],
+                    weights=config.pretrained_backbone_weights,
+                    norm_layer=FrozenBatchNorm2d,
+                )
+                # Note: The assumption here is that we are using a ResNet model (and hence layer4 is the final
+                # feature map).
+                # Note: The forward method of this returns a dict: {"feature_map": output}.
+                self.backbone = IntermediateLayerGetter(
+                    backbone_model, return_layers={"layer4": "feature_map"}
+                )
+                if config.consecutive_frames > 1:
+                    # Widen conv1 for channel-stacked frame histories. `IntermediateLayerGetter`
+                    # holds module references, so the swap must go through `self.backbone`
+                    # itself (reassigning `backbone_model.conv1` here would be a silent no-op).
+                    # Inflate the pretrained filters by tiling x (1 / consecutive_frames) so
+                    # that with identical frames the pre-BN activation exactly matches the
+                    # pretrained statistics (FrozenBatchNorm2d running stats are frozen).
+                    old_conv1 = self.backbone["conv1"]
+                    wide_conv1 = nn.Conv2d(
+                        old_conv1.in_channels * config.consecutive_frames,
+                        old_conv1.out_channels,
+                        kernel_size=old_conv1.kernel_size,
+                        stride=old_conv1.stride,
+                        padding=old_conv1.padding,
+                        bias=old_conv1.bias is not None,
                     )
-                self.backbone["conv1"] = wide_conv1
+                    with torch.no_grad():
+                        wide_conv1.weight.copy_(
+                            old_conv1.weight.repeat(1, config.consecutive_frames, 1, 1)
+                            / config.consecutive_frames
+                        )
+                    self.backbone["conv1"] = wide_conv1
+                backbone_out_channels = backbone_model.fc.in_features
+                if config.freeze_vision_backbone:
+                    self.backbone.requires_grad_(False)
+                    self.backbone.eval()
 
         # Transformer (acts as VAE decoder when training with the variational objective).
         self.encoder = ACTEncoder(config)
@@ -494,7 +512,7 @@ class ACT(nn.Module):
         self.encoder_latent_input_proj = nn.Linear(config.latent_dim, config.dim_model)
         if self.config.image_features:
             self.encoder_img_feat_input_proj = nn.Conv2d(
-                backbone_model.fc.in_features, config.dim_model, kernel_size=1
+                backbone_out_channels, config.dim_model, kernel_size=1
             )
         # Transformer encoder positional embeddings.
         n_1d_tokens = 1  # for the latent

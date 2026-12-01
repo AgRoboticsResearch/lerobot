@@ -53,11 +53,17 @@ class ACTConfig(PreTrainedConfig):
             the output data name, and the value is PolicyFeature, which consists of FeatureType and shape attributes.
         normalization_mapping: A dictionary that maps from a str value of FeatureType (e.g., "STATE", "VISUAL") to
             a corresponding NormalizationMode (e.g., NormalizationMode.MIN_MAX)
-        vision_backbone: Name of the torchvision resnet backbone to use for encoding images.
-        pretrained_backbone_weights: Pretrained weights from torchvision to initialize the backbone.
+        vision_backbone: Name of the torchvision resnet backbone or timm DINOv3 ViT backbone
+            (e.g. ``"vit_small_patch16_dinov3"``) to use for encoding images.
+        pretrained_backbone_weights: Pretrained weights from torchvision to initialize a ResNet backbone.
             `None` means no pretrained weights.
         replace_final_stride_with_dilation: Whether to replace the ResNet's final 2x2 stride with a dilated
             convolution.
+        dinov3_pretrained: Whether to load pretrained weights when using a DINOv3 backbone.
+        dinov3_image_size: Target ``(height, width)`` fed into the DINOv3 backbone (must be divisible by
+            patch size, e.g. 16).
+        dinov3_crop_ratio: Random crop ratio in ``(0, 1]`` applied during training when using DINOv3.
+        freeze_vision_backbone: Whether to freeze all vision backbone weights during training.
         pre_norm: Whether to use "pre-norm" in the transformer blocks.
         dim_model: The transformer blocks' main hidden dimension.
         n_heads: The number of heads to use in the transformer blocks' multi-head attention.
@@ -141,6 +147,10 @@ class ACTConfig(PreTrainedConfig):
     vision_backbone: str = "resnet18"
     pretrained_backbone_weights: str | None = "ResNet18_Weights.IMAGENET1K_V1"
     replace_final_stride_with_dilation: int = False
+    dinov3_pretrained: bool = True
+    dinov3_image_size: tuple[int, int] = (240, 320)
+    dinov3_crop_ratio: float = 1.0
+    freeze_vision_backbone: bool = False
     # Transformer layers.
     pre_norm: bool = False
     dim_model: int = 512
@@ -219,9 +229,14 @@ class ACTConfig(PreTrainedConfig):
             self.normalization_mapping["STATE"] = NormalizationMode.MIN_MAX
             self.normalization_mapping["ACTION"] = NormalizationMode.MIN_MAX
 
-        if not self.vision_backbone.startswith("resnet"):
+        if not (self.vision_backbone.startswith("resnet") or self.uses_dinov3_backbone):
             raise ValueError(
-                f"`vision_backbone` must be one of the ResNet variants. Got {self.vision_backbone}."
+                "`vision_backbone` must be a ResNet variant (starting with 'resnet') or a DINOv3 "
+                f"backbone (containing 'dinov3'). Got {self.vision_backbone}."
+            )
+        if self.uses_dinov3_backbone and self.consecutive_frames > 1:
+            raise ValueError(
+                "`consecutive_frames > 1` widens ResNet conv1 and is not supported with a DINOv3 backbone."
             )
         if self.action_objective not in {"l1", "flow_matching", "diffusion"}:
             raise ValueError(
@@ -266,9 +281,7 @@ class ACTConfig(PreTrainedConfig):
                 f"Multiple observation steps not handled yet. Got `nobs_steps={self.n_obs_steps}`"
             )
         if self.consecutive_frames < 1:
-            raise ValueError(
-                f"`consecutive_frames` must be >= 1. Got {self.consecutive_frames}."
-            )
+            raise ValueError(f"`consecutive_frames` must be >= 1. Got {self.consecutive_frames}.")
 
     def get_optimizer_preset(self) -> AdamWConfig:
         return AdamWConfig(
@@ -282,6 +295,10 @@ class ACTConfig(PreTrainedConfig):
     def validate_features(self) -> None:
         if not self.image_features and not self.env_state_feature:
             raise ValueError("You must provide at least one image or the environment state among the inputs.")
+
+    @property
+    def uses_dinov3_backbone(self) -> bool:
+        return "dinov3" in self.vision_backbone
 
     @property
     def observation_delta_indices(self) -> list | None:

@@ -190,6 +190,7 @@ phone = ["hebi-py>=2.8.0,<2.12.0", "teleop>=0.1.0,<0.2.0", "fastapi<1.0", "lerob
 
 # Policies
 diffusion = ["lerobot[diffusers-dep]"]
+dinov3 = ["timm>=1.0.20,<1.1.0"]
 umi-official-dp = ["lerobot[diffusers-dep]", "timm>=1.0.0,<1.1.0"]
 lingbot_va = [
     "lerobot[transformers-dep]",
@@ -278,6 +279,7 @@ all = [
     "lerobot[kinematics]",
     "lerobot[intelrealsense]",
     "lerobot[diffusion]",
+    "lerobot[dinov3]",
     "lerobot[multi_task_dit]",
     "lerobot[wallx]",
     "lerobot[pi]",

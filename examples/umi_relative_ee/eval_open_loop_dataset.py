@@ -265,7 +265,9 @@ def run_stability_eval(
         raise ValueError("No valid stability anchors were found")
     logger.info(
         "Stability eval: %d anchors × intervals %s on %d episodes",
-        len(anchors), intervals, len({ep for _, ep, _ in anchors}),
+        len(anchors),
+        intervals,
+        len({ep for _, ep, _ in anchors}),
     )
 
     samples: list[dict[str, float]] = []
@@ -278,12 +280,26 @@ def run_stability_eval(
             pair_index += 1
             seed = args.seed + pair_index  # same realization for both members
             chunk_a, _, sec_a = predict_chunk_at_frame(
-                dataset, dataset_index, anchor_frame, seed, policy,
-                preprocessor, postprocessor, device, args.task,
+                dataset,
+                dataset_index,
+                anchor_frame,
+                seed,
+                policy,
+                preprocessor,
+                postprocessor,
+                device,
+                args.task,
             )
             chunk_b, _, sec_b = predict_chunk_at_frame(
-                dataset, dataset_index + interval, anchor_frame + interval, seed, policy,
-                preprocessor, postprocessor, device, args.task,
+                dataset,
+                dataset_index + interval,
+                anchor_frame + interval,
+                seed,
+                policy,
+                preprocessor,
+                postprocessor,
+                device,
+                args.task,
             )
             inference_seconds += [sec_a, sec_b]
             steps = min(len(chunk_a) - interval, len(chunk_b))
@@ -291,9 +307,7 @@ def run_stability_eval(
                 continue
             aligned_a = chunk_a[interval : interval + steps]
             aligned_b = chunk_b[:steps]
-            xyz_disagreement = torch.linalg.vector_norm(
-                aligned_a[:, :3] - aligned_b[:, :3], dim=-1
-            )
+            xyz_disagreement = torch.linalg.vector_norm(aligned_a[:, :3] - aligned_b[:, :3], dim=-1)
             rot_disagreement = rotation_error_deg(aligned_a, aligned_b)
             gripper_disagreement = (aligned_a[:, 6] - aligned_b[:, 6]).abs()
             samples.append(
@@ -501,9 +515,7 @@ def run_cross_frame_mse_eval(
                     "action_cross_frame_mse_normalized": float((normalized_delta**2).mean()),
                     "xyz_cross_frame_mse_mm2_per_dim": float((xyz_delta_mm**2).mean()),
                     "rotvec_cross_frame_mse_deg2_per_dim": float((rotvec_delta_deg**2).mean()),
-                    "rotation_geodesic_cross_frame_mse_deg2": float(
-                        (geodesic[:horizon_steps] ** 2).mean()
-                    ),
+                    "rotation_geodesic_cross_frame_mse_deg2": float((geodesic[:horizon_steps] ** 2).mean()),
                     "gripper_cross_frame_mse": float((delta[:, 6] ** 2).mean()),
                 }
             )
@@ -511,15 +523,11 @@ def run_cross_frame_mse_eval(
         for sample in horizon_samples:
             episode_rows[int(sample["episode_index"])].append(sample)
         episode_means = {
-            episode: {
-                metric: float(np.mean([sample[metric] for sample in rows]))
-                for metric in metrics
-            }
+            episode: {metric: float(np.mean([sample[metric] for sample in rows])) for metric in metrics}
             for episode, rows in episode_rows.items()
         }
         episode_balanced = {
-            metric: float(np.mean([row[metric] for row in episode_means.values()]))
-            for metric in metrics
+            metric: float(np.mean([row[metric] for row in episode_means.values()])) for metric in metrics
         }
         horizon_results[horizon_key] = {
             "normalization": {
@@ -530,9 +538,7 @@ def run_cross_frame_mse_eval(
                 "num_episodes": len(episode_rows),
                 "num_pairs": len(horizon_samples),
                 "episode_balanced": episode_balanced,
-                "episode_balanced_95ci": bootstrap_episode_confidence_intervals(
-                    episode_means, metrics
-                ),
+                "episode_balanced_95ci": bootstrap_episode_confidence_intervals(episode_means, metrics),
                 "per_episode": episode_means,
             },
             "samples": horizon_samples,
@@ -584,10 +590,7 @@ def run_cross_frame_mse_eval(
     logger.info("Saved %s", report_path)
     print(
         json.dumps(
-            {
-                horizon: result["summary"]["episode_balanced"]
-                for horizon, result in horizon_results.items()
-            },
+            {horizon: result["summary"]["episode_balanced"] for horizon, result in horizon_results.items()},
             indent=2,
         )
     )
@@ -924,6 +927,7 @@ def inference_step_field(policy_config: PreTrainedConfig) -> str:
             return "diffusion_num_inference_steps"
     if policy_config.type in {
         "diffusion",
+        "dino_flow",
         "umi_official_dp",
         "umi_official_transformer_dp",
         "lingbot_va",

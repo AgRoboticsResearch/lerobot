@@ -54,6 +54,7 @@ from lerobot.utils.feature_utils import dataset_to_policy_features
 
 from .act.configuration_act import ACTConfig
 from .diffusion.configuration_diffusion import DiffusionConfig
+from .dino_flow.configuration_dino_flow import DinoFlowConfig
 from .eo1.configuration_eo1 import EO1Config
 from .gaussian_actor.configuration_gaussian_actor import GaussianActorConfig
 from .groot.configuration_groot import GrootConfig
@@ -130,7 +131,7 @@ def get_policy_class(name: str) -> type[PreTrainedPolicy]:
     at once, improving startup time and reducing dependencies.
 
     Args:
-        name: The name of the policy. Supported names are "tdmpc", "diffusion", "act",
+        name: The name of the policy. Supported names are "tdmpc", "diffusion", "dino_flow", "act",
             "multi_task_dit", "vqbet", "pi0", "pi05", "gaussian_actor", "smolvla", "wall_x".
     Returns:
         The policy class corresponding to the given name.
@@ -158,6 +159,10 @@ def get_policy_class(name: str) -> type[PreTrainedPolicy]:
         from .act.modeling_act import ACTPolicy
 
         return ACTPolicy
+    elif name == "dino_flow":
+        from .dino_flow.modeling_dino_flow import DinoFlowPolicy
+
+        return DinoFlowPolicy
     elif name == "lingbot_va":
         from .lingbot_va.modeling_lingbot_va import LingBotVAPolicy
 
@@ -222,7 +227,7 @@ def make_policy_config(policy_type: str, **kwargs) -> PreTrainedConfig:
 
     Args:
         policy_type: The type of the policy. Supported types include "tdmpc",
-                     "multi_task_dit", "diffusion", "act", "vqbet", "pi0", "pi05", "gaussian_actor",
+                     "multi_task_dit", "diffusion", "dino_flow", "act", "vqbet", "pi0", "pi05", "gaussian_actor",
                      "smolvla", "wall_x".
         **kwargs: Keyword arguments to be passed to the configuration class constructor.
 
@@ -242,6 +247,8 @@ def make_policy_config(policy_type: str, **kwargs) -> PreTrainedConfig:
         return UmiOfficialTransformerDPConfig(**kwargs)
     elif policy_type == "act":
         return ACTConfig(**kwargs)
+    elif policy_type == "dino_flow":
+        return DinoFlowConfig(**kwargs)
     elif policy_type == "lingbot_va":
         return LingBotVAConfig(**kwargs)
     elif policy_type == "multi_task_dit":
@@ -388,6 +395,14 @@ def make_pre_post_processors(
         from .act.processor_act import make_act_pre_post_processors
 
         processors = make_act_pre_post_processors(
+            config=policy_cfg,
+            dataset_stats=kwargs.get("dataset_stats"),
+        )
+
+    elif isinstance(policy_cfg, DinoFlowConfig):
+        from .dino_flow.processor_dino_flow import make_dino_flow_pre_post_processors
+
+        processors = make_dino_flow_pre_post_processors(
             config=policy_cfg,
             dataset_stats=kwargs.get("dataset_stats"),
         )
