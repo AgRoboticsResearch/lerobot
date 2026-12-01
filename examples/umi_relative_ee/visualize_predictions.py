@@ -925,9 +925,11 @@ def main():
 
         frame_idx = int(batch["frame_index"][0].item())
 
-        # uint8 camera -> float/255 (matches _normalize_uint8_cameras)
-        if CAMERA_KEY in batch and batch[CAMERA_KEY].dtype == torch.uint8:
-            batch[CAMERA_KEY] = batch[CAMERA_KEY].to(torch.float32) / 255.0
+        # uint8 cameras -> float/255 (matches _normalize_uint8_cameras); applies
+        # to every observation.images.* key (camera, target_ref, ...).
+        for img_key in (k for k in batch if k.startswith("observation.images.")):
+            if batch[img_key].dtype == torch.uint8:
+                batch[img_key] = batch[img_key].to(torch.float32) / 255.0
         # task: inject if collate dropped it
         if not batch.get("task"):
             batch["task"] = [args.task]
