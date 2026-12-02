@@ -15,6 +15,7 @@
 from lerobot.utils.action_interpolator import ActionInterpolator as ActionInterpolator
 
 from .act.configuration_act import ACTConfig as ACTConfig
+from .corp.configuration_corp import CoRPConfig as CoRPConfig
 from .diffusion.configuration_diffusion import DiffusionConfig as DiffusionConfig
 from .dino_flow.configuration_dino_flow import DinoFlowConfig as DinoFlowConfig
 from .eo1.configuration_eo1 import EO1Config as EO1Config
@@ -41,6 +42,7 @@ from .xvla.configuration_xvla import XVLAConfig as XVLAConfig
 __all__ = [
     # Configuration classes
     "ACTConfig",
+    "CoRPConfig",
     "DiffusionConfig",
     "DinoFlowConfig",
     "EO1Config",

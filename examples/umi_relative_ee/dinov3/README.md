@@ -32,6 +32,28 @@ UMI_RESUME=true ./examples/umi_relative_ee/dinov3/run_dino_flow.sh 100000 1000 1
 
 Environment overrides: `DINO_ROOT`, `UMI_TRAIN_ROOT`, `UMI_VAL_ROOT`, `BATCH_SIZE`, `FREEZE`, `LR_BACKBONE`, `VAL_FREQ`.
 
+## CoRP for UMI strawberry picking
+
+`--policy.type=corp` adapts the [CoRP paper](https://arxiv.org/abs/2610.08183) and [reference implementation](https://github.com/corp-policy/CoRP/tree/52445740aa9517ae396cc8fb14bae8fe5922f118). It uses the same DINOv3-S backbone, UMI relative-EE transforms, optimizer schedule, and held-out split as DinoFlow. CoRP compresses each camera's patch grid to 48 learned-query tokens and uses a single DiT block that caches the observation keys and values for all 10 Euler steps. A learned task token conditions the resampler and DiT for the single strawberry-picking task, with a separate token for UMI proprioception. Start training with the pretrained DINOv3 backbone and a freshly initialized CoRP head.
+
+```bash
+export DINO_ROOT="$PWD/outputs/dinov3_training"
+DINO_POLICY=corp ./examples/umi_relative_ee/dinov3/run_dino_flow.sh 100000 1000 10000
+```
+
+Set `UMI_RESUME=true` with the same `DINO_POLICY`, `DINO_ROOT`, seed, and step count to resume from the last checkpoint. For a CPU smoke run, use `DINO_DEVICE=cpu`, `BATCH_SIZE=1`, `NUM_WORKERS=0`, and `VAL_FREQ=0` with a short step budget.
+
+```bash
+PYTHONPATH=src uv run --extra training --extra dinov3 python \
+  examples/umi_relative_ee/eval_open_loop_dataset.py \
+  --pretrained_path="$DINO_ROOT/train/corp_seed1000_100000steps/checkpoints/last/pretrained_model" \
+  --dataset_root=/mnt/data1/sroi/lerobot/sroiv2_strawberry_picking_lab_validation \
+  --repo_id=sroi/sroiv2_strawberry_picking_lab_validation \
+  --output_dir="$DINO_ROOT/eval/corp_seed1000_100000steps"
+```
+
+For a token-budget ablation through `train_umi_relative_ee.py`, vary `--policy.tokens_per_view` while keeping the checkpoint selection and validation split fixed. Sweep `--num_steps` at evaluation time to measure the latency and accuracy tradeoff on one checkpoint.
+
 ## Open-Loop Evaluation
 
 ```bash

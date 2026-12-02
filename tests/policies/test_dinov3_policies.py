@@ -22,6 +22,7 @@ pytest.importorskip("timm")
 from lerobot.configs.types import FeatureType, PolicyFeature
 from lerobot.policies.act.configuration_act import ACTConfig
 from lerobot.policies.act.modeling_act import ACTPolicy
+from lerobot.policies.corp.configuration_corp import CoRPConfig
 from lerobot.policies.dino_flow.configuration_dino_flow import DinoFlowConfig
 from lerobot.policies.dino_flow.modeling_dino_flow import DinoFlowPolicy
 from lerobot.policies.dinov3_backbone import DinoV3Backbone
@@ -31,7 +32,7 @@ from lerobot.processor import (
     UmiDeriveStateFromActionStep,
     UmiRelativeStateStep,
 )
-from lerobot.utils.constants import ACTION, OBS_IMAGE, OBS_STATE
+from lerobot.utils.constants import ACTION, OBS_IMAGE, OBS_IMAGES, OBS_STATE
 
 CAMERA_KEY = f"{OBS_IMAGE}.camera"
 
@@ -295,3 +296,60 @@ def test_dino_flow_factory_and_umi_processors():
     assert derive.window == 2
     assert state_step.window == 2
     assert abs_step.single_action_reference_steps == 2
+
+
+def test_corp_compresses_each_view_and_caches_prefix_during_sampling(monkeypatch):
+    second_camera = f"{OBS_IMAGE}.wrist"
+    visual_feature = PolicyFeature(type=FeatureType.VISUAL, shape=(3, 48, 64))
+    cfg = make_policy_config(
+        "corp",
+        input_features={
+            CAMERA_KEY: visual_feature,
+            second_camera: visual_feature,
+            OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(20,)),
+        },
+        output_features={ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(10,))},
+        use_umi_relative_ee=True,
+        chunk_size=4,
+        n_action_steps=2,
+        vision_backbone_pretrained=False,
+        image_size=(32, 48),
+        dim_model=32,
+        n_heads=4,
+        dim_feedforward=64,
+        n_dit_layers=2,
+        tokens_per_view=3,
+        device="cpu",
+    )
+    assert isinstance(cfg, CoRPConfig)
+    policy = get_policy_class("corp")(cfg)
+    batch = _make_batch()
+    batch[second_camera] = torch.randn_like(batch[CAMERA_KEY])
+    batch["action_is_pad"][0, -1] = True
+    images = [batch[CAMERA_KEY], batch[second_camera]]
+    with torch.no_grad():
+        tokens, _ = policy.model.encode_obs({**batch, OBS_IMAGES: images})
+    assert tokens.shape == (2, 2 * 3 + 1 + 1, 32)
+
+    loss, _ = policy(batch)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert policy.model.resampler.queries.grad.abs().sum() > 0
+    assert policy.model.backbone.model.patch_embed.proj.weight.grad.abs().sum() > 0
+
+    prefix_calls = []
+    for block in policy.model.blocks:
+        encode_prefix = block.encode_prefix
+
+        def count_prefix(*args, encode_prefix=encode_prefix, **kwargs):
+            prefix_calls.append(True)
+            return encode_prefix(*args, **kwargs)
+
+        monkeypatch.setattr(block, "encode_prefix", count_prefix)
+
+    noise = torch.randn_like(batch[ACTION])
+    chunk = policy.predict_action_chunk(batch, noise=noise, num_steps=3)
+    assert chunk.shape == noise.shape
+    assert torch.isfinite(chunk).all()
+    assert len(prefix_calls) == cfg.n_dit_layers
+    torch.testing.assert_close(chunk, policy.predict_action_chunk(batch, noise=noise, num_steps=3))

@@ -37,11 +37,11 @@ from lerobot.processor import (
 )
 from lerobot.utils.constants import POLICY_POSTPROCESSOR_DEFAULT_NAME, POLICY_PREPROCESSOR_DEFAULT_NAME
 
-from .configuration_dino_flow import DinoFlowConfig
+from .configuration_dino_flow import DinoFlowBaseConfig
 
 
 def make_dino_flow_pre_post_processors(
-    config: DinoFlowConfig,
+    config: DinoFlowBaseConfig,
     dataset_stats: dict[str, dict[str, torch.Tensor]] | None = None,
 ) -> tuple[
     PolicyProcessorPipeline[dict[str, Any], dict[str, Any]],

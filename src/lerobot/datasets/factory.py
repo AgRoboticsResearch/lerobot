@@ -87,6 +87,7 @@ def make_dataset(
     use_umi_relative_ee = bool(getattr(trainable_config, "use_umi_relative_ee", False))
     if use_umi_relative_ee and trainable_config.type not in {
         "act",
+        "corp",
         "dino_flow",
         "diffusion",
         "umi_official_dp",
@@ -97,7 +98,7 @@ def make_dataset(
         "lingbot_va",
     }:
         raise ValueError(
-            "UMI relative-EE training is supported for policy.type=act, dino_flow, diffusion, umi_official_dp, "
+            "UMI relative-EE training is supported for policy.type=act, corp, dino_flow, diffusion, umi_official_dp, "
             "umi_official_transformer_dp, smolvla, pi05, multi_task_dit, or lingbot_va."
         )
     if use_umi_relative_ee and dataset_config.streaming:

@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Train Variant B: DinoFlow (DINOv3-S + lightweight AdaLN-Zero DiT flow-matching
-# head) on the UMI relative-EE strawberry picking dataset.
+# Train DinoFlow or CoRP on the UMI relative-EE strawberry picking dataset.
 set -euo pipefail
 
 STEPS="${1:-100000}"
@@ -18,8 +17,14 @@ BATCH_SIZE="${BATCH_SIZE:-8}"
 NUM_WORKERS="${NUM_WORKERS:-4}"
 FREEZE="${FREEZE:-false}"
 LR_BACKBONE="${LR_BACKBONE:-1e-5}"
+DINO_POLICY="${DINO_POLICY:-dino_flow}"
+DINO_DEVICE="${DINO_DEVICE:-cuda}"
+if [[ "$DINO_POLICY" != "dino_flow" && "$DINO_POLICY" != "corp" ]]; then
+  echo "DINO_POLICY must be dino_flow or corp, got $DINO_POLICY" >&2
+  exit 2
+fi
 
-RUN_NAME="dino_flow_seed${SEED}_${STEPS}steps"
+RUN_NAME="${DINO_POLICY}_seed${SEED}_${STEPS}steps"
 OUT="$ARTIFACT_ROOT/train/$RUN_NAME"
 LOG="$ARTIFACT_ROOT/logs/$RUN_NAME.log"
 
@@ -46,7 +51,7 @@ COMMON=(
   --validation_dataset.use_imagenet_stats=true
   --dataset.video_backend=pyav
   --validation_dataset.video_backend=pyav
-  --policy.device=cuda
+  --policy.device="$DINO_DEVICE"
   --policy.use_umi_relative_ee=true
   --policy.umi_rot6d_identity_norm=true
   --policy.push_to_hub=false
@@ -67,7 +72,7 @@ COMMON=(
 )
 
 POLICY=(
-  --policy.type=dino_flow
+  --policy.type="$DINO_POLICY"
   --policy.chunk_size=30
   --policy.n_action_steps=15
   --policy.vision_backbone=vit_small_patch16_dinov3
@@ -77,7 +82,7 @@ POLICY=(
   --policy.optimizer_lr_backbone="$LR_BACKBONE"
 )
 
-echo "[$(date '+%F %T')] starting $RUN_NAME on host GPU" | tee "$LOG"
+echo "[$(date '+%F %T')] starting $RUN_NAME on $DINO_DEVICE" | tee -a "$LOG"
 if [[ "${UMI_RESUME:-false}" == "true" ]]; then
   RESUME_CFG="$OUT/checkpoints/last/pretrained_model/train_config.json"
   if [[ ! -f "$RESUME_CFG" ]]; then
@@ -85,7 +90,7 @@ if [[ "${UMI_RESUME:-false}" == "true" ]]; then
     exit 3
   fi
   echo "[run] resume=true for $RUN_NAME from $RESUME_CFG" | tee -a "$LOG"
-  HF_HUB_OFFLINE=0 PYTHONPATH=src uv run --extra training --extra dinov3 python \
+  HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-0}" PYTHONPATH=src uv run --extra training --extra dinov3 python \
     examples/umi_relative_ee/train_umi_relative_ee.py \
     --config_path="$RESUME_CFG" \
     --resume=true \
@@ -98,13 +103,13 @@ if [[ "${UMI_RESUME:-false}" == "true" ]]; then
     --val_freq="$VAL_FREQ" \
     --save_freq="$SAVE_FREQ" \
     --save_checkpoint=true \
-    --policy.device=cuda \
+    --policy.device="$DINO_DEVICE" \
     --wandb.enable=false \
     2>&1 | tee -a "$LOG"
   echo "[$(date '+%F %T')] completed $RUN_NAME" | tee -a "$LOG"
   exit 0
 fi
 
-HF_HUB_OFFLINE=0 PYTHONPATH=src uv run --extra training --extra dinov3 python \
+HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-0}" PYTHONPATH=src uv run --extra training --extra dinov3 python \
   "${COMMON[@]}" "${POLICY[@]}" 2>&1 | tee -a "$LOG"
 echo "[$(date '+%F %T')] completed $RUN_NAME" | tee -a "$LOG"

@@ -17,6 +17,7 @@
 """DINOv3-S + Flow-Matching DiT policy."""
 
 from collections import deque
+from functools import partial
 
 import einops
 import torch
@@ -29,24 +30,24 @@ from lerobot.policies.flow_matching import integrate_flow_matching, reduce_flow_
 from lerobot.policies.pretrained import PreTrainedPolicy
 from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
 
-from .configuration_dino_flow import DinoFlowConfig
+from .configuration_dino_flow import DinoFlowBaseConfig, DinoFlowConfig
 
 
 def _modulate(x: Tensor, shift: Tensor, scale: Tensor) -> Tensor:
     return x * (1.0 + scale) + shift
 
 
-class DinoFlowPolicy(PreTrainedPolicy):
-    """DINOv3-S visuomotor policy with a lightweight AdaLN-Zero DiT flow-matching head."""
+class DinoFlowBasePolicy(PreTrainedPolicy):
+    """Shared flow-matching training and action queue for DINOv3 policies."""
 
-    config_class = DinoFlowConfig
-    name = "dino_flow"
+    config_class = DinoFlowBaseConfig
+    name = "dino_flow_base"
 
-    def __init__(self, config: DinoFlowConfig, **kwargs):
+    def __init__(self, config: DinoFlowBaseConfig, model_class):
         super().__init__(config)
         config.validate_features()
         self.config = config
-        self.model = DinoFlowModel(config)
+        self.model = model_class(config)
         self.reset()
 
     def get_optim_params(self) -> list[dict]:
@@ -91,13 +92,13 @@ class DinoFlowPolicy(PreTrainedPolicy):
         batch[OBS_IMAGES] = [batch[key] for key in self.config.image_features]
 
         # Encode visual + proprioceptive observations once and reuse across all ODE steps.
-        memory, cond = self.model.encode_obs(batch)
-        batch_size = memory.shape[0]
+        obs_tokens, denoise = self.model.prepare_denoiser(batch)
+        batch_size = obs_tokens.shape[0]
         action_dim = self.config.action_feature.shape[0]
         expected_shape = (batch_size, self.config.chunk_size, action_dim)
 
         if noise is None:
-            noise = torch.randn(expected_shape, device=memory.device, dtype=memory.dtype)
+            noise = torch.randn(expected_shape, device=obs_tokens.device, dtype=obs_tokens.dtype)
         elif tuple(noise.shape) != expected_shape:
             raise ValueError(f"Flow noise must have shape {expected_shape}, got {tuple(noise.shape)}.")
 
@@ -105,7 +106,7 @@ class DinoFlowPolicy(PreTrainedPolicy):
         return integrate_flow_matching(
             noise,
             steps,
-            lambda noisy_actions, time: self.model.denoise(noisy_actions, time, memory, cond),
+            denoise,
             active_action_dim=action_dim,
             mask_padded_dims=False,
         )
@@ -126,14 +127,24 @@ class DinoFlowPolicy(PreTrainedPolicy):
         noisy_actions = time_expanded * noise + (1.0 - time_expanded) * actions
         target_velocity = noise - actions
 
-        memory, cond = self.model.encode_obs(batch)
-        predicted_velocity = self.model.denoise(noisy_actions, time, memory, cond)
+        _, denoise = self.model.prepare_denoiser(batch)
+        predicted_velocity = denoise(noisy_actions, time)
         losses = F.mse_loss(predicted_velocity, target_velocity, reduction="none")
         loss, loss_per_dim = reduce_flow_matching_loss(losses, batch.get("action_is_pad"))
         return loss, {
             "flow_loss": loss.item(),
             "flow_loss_per_dim": loss_per_dim.detach().cpu().tolist(),
         }
+
+
+class DinoFlowPolicy(DinoFlowBasePolicy):
+    """DINOv3-S visuomotor policy with an AdaLN-Zero DiT flow-matching head."""
+
+    config_class = DinoFlowConfig
+    name = "dino_flow"
+
+    def __init__(self, config: DinoFlowConfig, **kwargs):
+        super().__init__(config, DinoFlowModel)
 
 
 class DiTBlock(nn.Module):
@@ -319,6 +330,10 @@ class DinoFlowModel(nn.Module):
         memory = self.obs_norm(self.obs_encoder(obs_tokens))
         cond = self.obs_cond_proj(memory.mean(dim=1))
         return memory, cond
+
+    def prepare_denoiser(self, batch: dict[str, Tensor]):
+        memory, cond = self.encode_obs(batch)
+        return memory, partial(self.denoise, memory=memory, cond=cond)
 
     def denoise(self, noisy_actions: Tensor, time: Tensor, memory: Tensor, cond: Tensor) -> Tensor:
         h = self.action_in_proj(noisy_actions) + self.action_pos_embed.weight.unsqueeze(0)

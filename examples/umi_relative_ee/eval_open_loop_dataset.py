@@ -928,6 +928,7 @@ def inference_step_field(policy_config: PreTrainedConfig) -> str:
     if policy_config.type in {
         "diffusion",
         "dino_flow",
+        "corp",
         "umi_official_dp",
         "umi_official_transformer_dp",
         "lingbot_va",

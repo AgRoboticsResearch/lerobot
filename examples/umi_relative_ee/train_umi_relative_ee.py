@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Train ACT, SmolVLA, or π0.5 on raw absolute-7D UMI relative-EE data.
+"""Train a registered policy on raw absolute-7D UMI relative-EE data.
 
 The standard dataset factory performs the shared 7D -> 10D action and derived
 20D state setup whenever ``--policy.use_umi_relative_ee=true``. This entrypoint

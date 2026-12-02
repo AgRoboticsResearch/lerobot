@@ -20,10 +20,9 @@ from lerobot.configs import NormalizationMode, PreTrainedConfig
 from lerobot.optim import AdamWConfig, CosineDecayWithWarmupSchedulerConfig
 
 
-@PreTrainedConfig.register_subclass("dino_flow")
 @dataclass
-class DinoFlowConfig(PreTrainedConfig):
-    """Configuration for DINOv3-S + lightweight Flow-Matching DiT policy."""
+class DinoFlowBaseConfig(PreTrainedConfig):
+    """Shared settings for DINOv3 flow-matching policies."""
 
     # Input / output structure.
     n_obs_steps: int = 1
@@ -50,15 +49,12 @@ class DinoFlowConfig(PreTrainedConfig):
     image_size: tuple[int, int] = (240, 320)
     image_crop_ratio: float = 1.0
     freeze_vision_backbone: bool = False
-    use_cls_token: bool = True
 
     # Observation encoder + Flow-Matching DiT architecture.
     dim_model: int = 512
     n_heads: int = 8
     dim_feedforward: int = 2048
-    n_obs_encoder_layers: int = 2
     n_dit_layers: int = 6
-    use_film: bool = True
     dropout: float = 0.1
 
     # Flow matching objective and ODE sampling.
@@ -94,22 +90,19 @@ class DinoFlowConfig(PreTrainedConfig):
             self.normalization_mapping["STATE"] = NormalizationMode.MIN_MAX
             self.normalization_mapping["ACTION"] = NormalizationMode.MIN_MAX
 
-        if self.n_action_steps > self.chunk_size:
+        if not 0 < self.n_action_steps <= self.chunk_size:
             raise ValueError(
-                f"n_action_steps ({self.n_action_steps}) cannot exceed chunk_size ({self.chunk_size})."
+                f"Expected 0 < n_action_steps <= chunk_size, got {self.n_action_steps} and {self.chunk_size}."
             )
         if self.n_obs_steps != 1:
-            raise ValueError(f"DinoFlowConfig requires n_obs_steps == 1, got {self.n_obs_steps}.")
+            raise ValueError(f"{type(self).__name__} requires n_obs_steps == 1, got {self.n_obs_steps}.")
         if self.dim_model <= 0 or self.n_heads <= 0 or self.dim_model % self.n_heads != 0:
             raise ValueError(
                 f"dim_model ({self.dim_model}) and n_heads ({self.n_heads}) must be positive and "
                 "dim_model must be divisible by n_heads."
             )
-        if self.n_obs_encoder_layers < 0 or self.n_dit_layers <= 0:
-            raise ValueError(
-                f"Expected n_obs_encoder_layers >= 0 and n_dit_layers > 0, got "
-                f"{self.n_obs_encoder_layers} and {self.n_dit_layers}."
-            )
+        if self.n_dit_layers <= 0:
+            raise ValueError(f"Expected n_dit_layers > 0, got {self.n_dit_layers}.")
         if not (0.0 < self.image_crop_ratio <= 1.0):
             raise ValueError(f"image_crop_ratio must be in (0, 1], got {self.image_crop_ratio}.")
         if "dinov3" not in self.vision_backbone:
@@ -163,3 +156,18 @@ class DinoFlowConfig(PreTrainedConfig):
     @property
     def reward_delta_indices(self) -> None:
         return None
+
+
+@PreTrainedConfig.register_subclass("dino_flow")
+@dataclass
+class DinoFlowConfig(DinoFlowBaseConfig):
+    """Configuration for DINOv3-S with a lightweight flow-matching DiT."""
+
+    use_cls_token: bool = True
+    n_obs_encoder_layers: int = 2
+    use_film: bool = True
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.n_obs_encoder_layers < 0:
+            raise ValueError(f"Expected n_obs_encoder_layers >= 0, got {self.n_obs_encoder_layers}.")
