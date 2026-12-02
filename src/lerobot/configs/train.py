@@ -14,6 +14,7 @@
 import builtins
 import datetime as dt
 import json
+import math
 import os
 import tempfile
 from dataclasses import dataclass, field
@@ -33,8 +34,29 @@ from . import parser
 from .default import DatasetConfig, EvalConfig, PeftConfig, WandBConfig
 from .policies import PreTrainedConfig
 from .rewards import RewardModelConfig
+from .types import NormalizationMode
 
 TRAIN_CONFIG_NAME = "train_config.json"
+DEFAULT_FRUIT_SUBSETS = ("strawberry_Dyson_RGB_032", "strawberry_samples_033")
+
+
+@dataclass
+class FruitSegmentationConfig:
+    """Independent labelled-image stream for joint DINOv3 ACT training."""
+
+    root: Path
+    subsets: list[str] = field(default_factory=lambda: list(DEFAULT_FRUIT_SUBSETS))
+    batch_size: int = 2
+    loss_weight: float = 0.1
+    num_workers: int = 2
+
+    def __post_init__(self) -> None:
+        if not self.subsets or self.batch_size <= 0 or self.num_workers < 0:
+            raise ValueError(
+                "Fruit segmentation requires subsets, a positive batch size and nonnegative workers."
+            )
+        if not math.isfinite(self.loss_weight) or self.loss_weight <= 0:
+            raise ValueError("Fruit segmentation loss_weight must be finite and positive.")
 
 
 def _migrate_legacy_rabc_fields(config: dict[str, Any]) -> dict[str, Any] | None:
@@ -120,6 +142,8 @@ class TrainPipelineConfig(HubMixin):
 
     # Rename map for the observation to override the image and state keys
     rename_map: dict[str, str] = field(default_factory=dict)
+    fruit_segmentation: FruitSegmentationConfig | None = None
+    dinov3_backbone_init: Path | None = None
     checkpoint_path: Path | None = field(init=False, default=None)
 
     @property
@@ -179,6 +203,27 @@ class TrainPipelineConfig(HubMixin):
             )
 
         active_cfg = self.trainable_config
+        if self.fruit_segmentation is not None or self.dinov3_backbone_init is not None:
+            from lerobot.policies.act.configuration_act import ACTConfig
+
+            if not isinstance(self.policy, ACTConfig) or not self.policy.uses_dinov3_backbone:
+                raise ValueError("Fruit supervision and DINOv3 backbone initialization require DINOv3 ACT.")
+            if self.dinov3_backbone_init is not None and not self.resume and self.policy.pretrained_path:
+                raise ValueError(
+                    "Use either dinov3_backbone_init or a full policy checkpoint for initialization."
+                )
+            if self.fruit_segmentation is not None:
+                if self.policy.fruit_seg_queries <= 0 or self.policy.freeze_vision_backbone:
+                    raise ValueError(
+                        "Joint training requires fruit_seg_queries > 0 and an unfrozen backbone."
+                    )
+                if (
+                    not self.dataset.use_imagenet_stats
+                    or self.policy.normalization_mapping.get("VISUAL") != NormalizationMode.MEAN_STD
+                ):
+                    raise ValueError("Joint training requires ImageNet mean/std visual normalization.")
+                if self.peft is not None or self.sample_weighting is not None:
+                    raise ValueError("Joint training requires standard full-parameter ACT optimization.")
         if not self.job_name:
             if self.env is None:
                 self.job_name = f"{active_cfg.type}"

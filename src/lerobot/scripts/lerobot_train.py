@@ -73,6 +73,8 @@ def update_policy(
     lr_scheduler=None,
     lock=None,
     sample_weighter=None,
+    fruit_batch=None,
+    fruit_loss_weight: float = 1.0,
 ) -> tuple[MetricsTracker, dict | None]:
     """
     Performs a single training step to update the policy's weights.
@@ -90,6 +92,8 @@ def update_policy(
         lr_scheduler: An optional learning rate scheduler.
         lock: An optional lock for thread-safe optimizer updates.
         sample_weighter: Optional SampleWeighter instance for per-sample loss weighting.
+        fruit_batch: Optional labelled-image batch for the ACT instance head.
+        fruit_loss_weight: Weight applied to the instance loss in a joint update.
 
     Returns:
         A tuple containing:
@@ -124,6 +128,10 @@ def update_policy(
                 output_dict = {}
             for key, value in weight_stats.items():
                 output_dict[f"sample_weight_{key}"] = value
+        elif fruit_batch is not None:
+            loss, output_dict = policy.forward(
+                batch, fruit_batch=fruit_batch, fruit_loss_weight=fruit_loss_weight
+            )
         else:
             loss, output_dict = policy.forward(batch)
 
@@ -159,6 +167,7 @@ def update_policy(
     train_metrics.lr = optimizer.param_groups[0]["lr"]
     train_metrics.update_s = time.perf_counter() - start_time
     return train_metrics, output_dict
+
 
 def _make_offline_dataloader(
     dataset,
@@ -418,6 +427,13 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
             rename_map=cfg.rename_map,
         )
 
+    if cfg.dinov3_backbone_init is not None and not cfg.resume:
+        from lerobot.policies.fruit_segmentation import load_fruit_backbone
+
+        load_fruit_backbone(policy.model.backbone, cfg.dinov3_backbone_init, policy.config.vision_backbone)
+        if is_main_process:
+            logging.info("Initialized DINOv3 from %s", cfg.dinov3_backbone_init)
+
     if cfg.peft is not None:
         if cfg.is_reward_model_training:
             raise ValueError("PEFT is only supported for policy training. ")
@@ -569,6 +585,35 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
         validation_dataloader = accelerator.prepare(validation_dataloader)
     dl_iter = cycle(dataloader)
 
+    fruit_iter = None
+    if cfg.fruit_segmentation is not None:
+        from torch.utils.data import DataLoader
+
+        from lerobot.datasets.fruit_segmentation import FruitSegmentationDataset, collate_fruit_segmentation
+        from lerobot.policies.fruit_segmentation import MASK_UPSAMPLE
+
+        fruit_cfg = cfg.fruit_segmentation
+        backbone = accelerator.unwrap_model(policy).model.backbone
+        fruit_data = FruitSegmentationDataset(
+            fruit_cfg.root,
+            "train",
+            fruit_cfg.subsets,
+            backbone.image_size,
+            tuple(side * MASK_UPSAMPLE for side in backbone.grid_size),
+            active_cfg.fruit_seg_queries,
+        )
+        fruit_loader = DataLoader(
+            fruit_data,
+            batch_size=fruit_cfg.batch_size,
+            shuffle=True,
+            num_workers=fruit_cfg.num_workers,
+            pin_memory=device.type == "cuda",
+            collate_fn=collate_fruit_segmentation,
+        )
+        fruit_iter = cycle(accelerator.prepare(fruit_loader))
+        if is_main_process:
+            logging.info("Joint fruit supervision: %d images from %s", len(fruit_data), fruit_cfg.subsets)
+
     policy.train()
 
     train_metrics = {
@@ -608,6 +653,7 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
         batch = next(dl_iter)
         _normalize_uint8_cameras(batch, dataset.meta.camera_keys)
         batch = preprocessor(batch)
+        fruit_batch = next(fruit_iter) if fruit_iter is not None else None
         train_tracker.dataloading_s = time.perf_counter() - start_time
 
         train_tracker, output_dict = update_policy(
@@ -619,6 +665,8 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
             accelerator=accelerator,
             lr_scheduler=lr_scheduler,
             sample_weighter=sample_weighter,
+            fruit_batch=fruit_batch,
+            fruit_loss_weight=cfg.fruit_segmentation.loss_weight if cfg.fruit_segmentation else 1.0,
         )
 
         # Note: eval and checkpoint happens *after* the `step`th training update has completed, so we
@@ -636,6 +684,12 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
 
         if is_log_step:
             logging.info(train_tracker)
+            if fruit_batch is not None:
+                logging.info(
+                    "Joint losses: action=%.5f fruit=%.5f",
+                    output_dict["action_loss"],
+                    output_dict["fruit_loss"],
+                )
             if wandb_logger:
                 wandb_log_dict = train_tracker.to_dict()
                 if output_dict:

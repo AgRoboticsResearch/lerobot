@@ -66,6 +66,8 @@ PYTHONPATH=src uv run --extra training --extra dinov3 python \
 
 ## Suggested Ablations
 
+For DINOv3 ACT with fruit instance supervision, see [Fruit Supervision for DINOv3 ACT](../../../docs/dino_act_fruit_segmentation.md) for transfer, joint, and hybrid training commands.
+
 - **Frozen vs. low-LR backbone**: `FREEZE=true ./examples/umi_relative_ee/dinov3/run_dino_flow.sh` vs. `LR_BACKBONE=1e-5` (default).
 - **Random crop augmentation**: Pass `--policy.image_crop_ratio=0.95` (`dino_flow`) or `--policy.dinov3_crop_ratio=0.95` (`act`).
 - **ODE step count sweep**: Evaluate a single `dino_flow` checkpoint with `--num_steps 4`, `--num_steps 8`, `--num_steps 10`.

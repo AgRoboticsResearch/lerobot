@@ -198,6 +198,9 @@ class ACTConfig(PreTrainedConfig):
     optimizer_weight_decay: float = 1e-4
     optimizer_lr_backbone: float = 1e-5
 
+    # A zero query budget keeps the instance head disabled.
+    fruit_seg_queries: int = 0
+
     def __post_init__(self):
         super().__post_init__()
 
@@ -238,6 +241,10 @@ class ACTConfig(PreTrainedConfig):
             raise ValueError(
                 "`consecutive_frames > 1` widens ResNet conv1 and is not supported with a DINOv3 backbone."
             )
+        if self.fruit_seg_queries < 0:
+            raise ValueError("fruit_seg_queries must be nonnegative.")
+        if self.fruit_seg_queries and (not self.uses_dinov3_backbone or self.dinov3_crop_ratio != 1.0):
+            raise ValueError("The fruit segmentation head requires DINOv3 with dinov3_crop_ratio=1.0.")
         if self.action_objective not in {"l1", "flow_matching", "diffusion"}:
             raise ValueError(
                 "`action_objective` must be 'l1', 'flow_matching', or 'diffusion', "
@@ -293,6 +300,8 @@ class ACTConfig(PreTrainedConfig):
         return None
 
     def validate_features(self) -> None:
+        if self.fruit_seg_queries and not self.image_features:
+            raise ValueError("The fruit segmentation head requires an image feature.")
         if not self.image_features and not self.env_state_feature:
             raise ValueError("You must provide at least one image or the environment state among the inputs.")
 

@@ -44,6 +44,7 @@ else:
 
 from ..dinov3_backbone import DinoV3Backbone
 from ..flow_matching import integrate_flow_matching, reduce_flow_matching_loss
+from ..fruit_segmentation import FruitBatch, FruitInstanceHead, fruit_instance_loss
 from ..pretrained import PreTrainedPolicy
 from .configuration_act import ACTConfig
 
@@ -72,6 +73,11 @@ class ACTPolicy(PreTrainedPolicy):
         self.config = config
 
         self.model = ACT(config)
+        self.fruit_head = (
+            FruitInstanceHead(self.model.backbone.out_channels, config.fruit_seg_queries)
+            if config.fruit_seg_queries
+            else None
+        )
         if config.action_objective == "diffusion":
             require_package("diffusers", extra="diffusion")
             self.noise_scheduler = DDIMScheduler(
@@ -170,8 +176,18 @@ class ACTPolicy(PreTrainedPolicy):
             batch[OBS_IMAGES] = [batch[key] for key in self.config.image_features]
             self._stack_consecutive_frames(batch)
 
+        return self._predict_prepared_chunk(batch, noise, num_steps)
+
+    def _predict_prepared_chunk(
+        self,
+        batch: dict[str, Tensor],
+        noise: Tensor | None,
+        num_steps: int | None,
+        camera_features: list[Tensor] | None = None,
+    ) -> Tensor:
+        model_kwargs = {"camera_features": camera_features} if camera_features is not None else {}
         if self.config.action_objective == "l1":
-            return self.model(batch)[0]
+            return self.model(batch, **model_kwargs)[0]
 
         batch_size = batch[OBS_IMAGES][0].shape[0] if OBS_IMAGES in batch else batch[OBS_STATE].shape[0]
         noise_ref = batch[OBS_IMAGES][0] if OBS_IMAGES in batch else batch[OBS_STATE]
@@ -201,12 +217,14 @@ class ACTPolicy(PreTrainedPolicy):
                 continuous_time = discrete_time.to(dtype=noise.dtype) / max(
                     self.config.diffusion_num_train_timesteps - 1, 1
                 )
-                predicted_noise = self.model(batch, noisy_actions=sample, time=continuous_time)[0]
+                predicted_noise = self.model(
+                    batch, noisy_actions=sample, time=continuous_time, **model_kwargs
+                )[0]
                 sample = self.noise_scheduler.step(predicted_noise, timestep, sample).prev_sample
             return sample
 
         def denoise_step(noisy_actions: Tensor, time: Tensor) -> Tensor:
-            return self.model(batch, noisy_actions=noisy_actions, time=time)[0]
+            return self.model(batch, noisy_actions=noisy_actions, time=time, **model_kwargs)[0]
 
         return integrate_flow_matching(
             noise,
@@ -216,8 +234,44 @@ class ACTPolicy(PreTrainedPolicy):
             mask_padded_dims=False,
         )
 
-    def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict]:
+    @torch.no_grad()
+    def predict_action_and_fruit(
+        self, batch: dict[str, Tensor], noise: Tensor | None = None, num_steps: int | None = None
+    ) -> tuple[Tensor, dict[str, dict[str, Tensor]]]:
+        """Return normalized action chunks and raw per-camera detections from shared patch maps."""
+        if self.fruit_head is None:
+            raise ValueError("This ACT checkpoint does not contain a fruit segmentation head.")
+        self.eval()
+        keys = list(self.config.image_features)
+        batch = {**batch, OBS_IMAGES: [batch[key] for key in keys]}
+        batch.pop(ACTION, None)
+        features = [self.model.backbone(image)["feature_map"] for image in batch[OBS_IMAGES]]
+        actions = self._predict_prepared_chunk(batch, noise, num_steps, features)
+        return actions, {key: self.fruit_head(feature) for key, feature in zip(keys, features, strict=True)}
+
+    def forward(
+        self,
+        batch: dict[str, Tensor],
+        *,
+        fruit_batch: FruitBatch | None = None,
+        fruit_loss_weight: float = 1.0,
+    ) -> tuple[Tensor, dict]:
         """Run the batch through the model and compute the loss for training or validation."""
+        action_loss, metrics = self._action_loss(batch)
+        if fruit_batch is None:
+            return action_loss, metrics
+        if self.fruit_head is None:
+            raise ValueError("Set fruit_seg_queries to enable fruit segmentation training.")
+        images, targets = fruit_batch
+        predictions = self.fruit_head(self.model.backbone(images)["feature_map"])
+        fruit_loss, fruit_metrics = fruit_instance_loss(predictions, targets)
+        return action_loss + fruit_loss_weight * fruit_loss, {
+            **metrics,
+            **fruit_metrics,
+            "action_loss": action_loss.detach().item(),
+        }
+
+    def _action_loss(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict]:
         if self.config.image_features:
             batch = dict(batch)  # shallow copy so that adding a key doesn't modify the original
             batch[OBS_IMAGES] = [batch[key] for key in self.config.image_features]
@@ -557,6 +611,8 @@ class ACT(nn.Module):
         batch: dict[str, Tensor],
         noisy_actions: Tensor | None = None,
         time: Tensor | None = None,
+        *,
+        camera_features: list[Tensor] | None = None,
     ) -> tuple[Tensor, tuple[Tensor, Tensor] | tuple[None, None]]:
         """A forward pass through the Action Chunking Transformer (with optional VAE encoder).
 
@@ -653,8 +709,12 @@ class ACT(nn.Module):
             # For a list of images, the H and W may vary but H*W is constant.
             # NOTE: If modifying this section, verify on MPS devices that
             # gradients remain stable (no explosions or NaNs).
-            for img in batch[OBS_IMAGES]:
-                cam_features = self.backbone(img)["feature_map"]
+            feature_maps = (
+                camera_features
+                if camera_features is not None
+                else (self.backbone(img)["feature_map"] for img in batch[OBS_IMAGES])
+            )
+            for cam_features in feature_maps:
                 cam_pos_embed = self.encoder_cam_feat_pos_embed(cam_features).to(dtype=cam_features.dtype)
                 cam_features = self.encoder_img_feat_input_proj(cam_features)
 

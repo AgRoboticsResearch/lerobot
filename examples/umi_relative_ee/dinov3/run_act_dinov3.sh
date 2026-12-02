@@ -20,8 +20,35 @@ FREEZE="${FREEZE:-false}"
 LR_BACKBONE="${LR_BACKBONE:-1e-6}"
 ACTION_OBJECTIVE="${ACTION_OBJECTIVE:-l1}"
 USE_VAE="${USE_VAE:-true}"
+DINO_DEVICE="${DINO_DEVICE:-cuda}"
+LOG_FREQ="${LOG_FREQ:-200}"
+BACKBONE_INIT="${DINOV3_BACKBONE_INIT:-}"
+FRUIT_ROOT="${FRUIT_SEG_ROOT:-}"
+DINO_PRETRAINED=true
+VARIANT=""
+EXTRAS=(--extra training --extra dinov3)
+SUPERVISION=()
+if [[ -n "$BACKBONE_INIT" ]]; then
+  VARIANT=_transfer
+  DINO_PRETRAINED=false
+  SUPERVISION+=(--dinov3_backbone_init="$BACKBONE_INIT")
+fi
+if [[ -n "$FRUIT_ROOT" ]]; then
+  VARIANT+="_joint"
+  EXTRAS+=(--extra scipy-dep)
+  SUPERVISION+=(
+    --policy.fruit_seg_queries="${FRUIT_SEG_QUERIES:-160}"
+    --fruit_segmentation.root="$FRUIT_ROOT"
+    --fruit_segmentation.loss_weight="${FRUIT_SEG_WEIGHT:-0.1}"
+    --fruit_segmentation.batch_size="${FRUIT_SEG_BATCH_SIZE:-2}"
+    --fruit_segmentation.num_workers="${FRUIT_SEG_WORKERS:-2}"
+  )
+  if [[ -n "${FRUIT_SEG_SUBSETS:-}" ]]; then
+    SUPERVISION+=(--fruit_segmentation.subsets="$FRUIT_SEG_SUBSETS")
+  fi
+fi
 
-RUN_NAME="act_dinov3_${ACTION_OBJECTIVE}_seed${SEED}_${STEPS}steps"
+RUN_NAME="act_dinov3_${ACTION_OBJECTIVE}${VARIANT}_seed${SEED}_${STEPS}steps"
 OUT="$ARTIFACT_ROOT/train/$RUN_NAME"
 LOG="$ARTIFACT_ROOT/logs/$RUN_NAME.log"
 
@@ -48,7 +75,7 @@ COMMON=(
   --validation_dataset.use_imagenet_stats=true
   --dataset.video_backend=pyav
   --validation_dataset.video_backend=pyav
-  --policy.device=cuda
+  --policy.device="$DINO_DEVICE"
   --policy.use_umi_relative_ee=true
   --policy.umi_rot6d_identity_norm=true
   --policy.push_to_hub=false
@@ -58,7 +85,7 @@ COMMON=(
   --num_workers="$NUM_WORKERS"
   --prefetch_factor=4
   --persistent_workers=true
-  --log_freq=200
+  --log_freq="$LOG_FREQ"
   --val_freq="$VAL_FREQ"
   --eval_freq=0
   --save_checkpoint=true
@@ -73,8 +100,8 @@ POLICY=(
   --policy.chunk_size=30
   --policy.n_action_steps=30
   --policy.vision_backbone=vit_small_patch16_dinov3
-  --policy.dinov3_pretrained=true
-  --policy.dinov3_image_size=[240,320]
+  --policy.dinov3_pretrained="$DINO_PRETRAINED"
+  --policy.dinov3_image_size="${DINO_IMAGE_SIZE:-[240,320]}"
   --policy.freeze_vision_backbone="$FREEZE"
   --policy.action_objective="$ACTION_OBJECTIVE"
   --policy.use_vae="$USE_VAE"
@@ -82,7 +109,7 @@ POLICY=(
   --policy.optimizer_lr_backbone="$LR_BACKBONE"
 )
 
-echo "[$(date '+%F %T')] starting $RUN_NAME on host GPU" | tee "$LOG"
+echo "[$(date '+%F %T')] starting $RUN_NAME on $DINO_DEVICE" | tee -a "$LOG"
 if [[ "${UMI_RESUME:-false}" == "true" ]]; then
   RESUME_CFG="$OUT/checkpoints/last/pretrained_model/train_config.json"
   if [[ ! -f "$RESUME_CFG" ]]; then
@@ -90,7 +117,7 @@ if [[ "${UMI_RESUME:-false}" == "true" ]]; then
     exit 3
   fi
   echo "[run] resume=true for $RUN_NAME from $RESUME_CFG" | tee -a "$LOG"
-  HF_HUB_OFFLINE=0 PYTHONPATH=src uv run --extra training --extra dinov3 python \
+  HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-0}" PYTHONPATH=src uv run "${EXTRAS[@]}" python \
     examples/umi_relative_ee/train_umi_relative_ee.py \
     --config_path="$RESUME_CFG" \
     --resume=true \
@@ -99,17 +126,17 @@ if [[ "${UMI_RESUME:-false}" == "true" ]]; then
     --num_workers="$NUM_WORKERS" \
     --prefetch_factor=4 \
     --persistent_workers=true \
-    --log_freq=200 \
+    --log_freq="$LOG_FREQ" \
     --val_freq="$VAL_FREQ" \
     --save_freq="$SAVE_FREQ" \
     --save_checkpoint=true \
-    --policy.device=cuda \
+    --policy.device="$DINO_DEVICE" \
     --wandb.enable=false \
     2>&1 | tee -a "$LOG"
   echo "[$(date '+%F %T')] completed $RUN_NAME" | tee -a "$LOG"
   exit 0
 fi
 
-HF_HUB_OFFLINE=0 PYTHONPATH=src uv run --extra training --extra dinov3 python \
-  "${COMMON[@]}" "${POLICY[@]}" 2>&1 | tee -a "$LOG"
+HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-0}" PYTHONPATH=src uv run "${EXTRAS[@]}" python \
+  "${COMMON[@]}" "${POLICY[@]}" "${SUPERVISION[@]}" 2>&1 | tee -a "$LOG"
 echo "[$(date '+%F %T')] completed $RUN_NAME" | tee -a "$LOG"

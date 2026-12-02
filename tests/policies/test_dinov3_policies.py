@@ -298,6 +298,44 @@ def test_dino_flow_factory_and_umi_processors():
     assert abs_step.single_action_reference_steps == 2
 
 
+def test_act_fruit_supervision_and_combined_inference():
+    pytest.importorskip("scipy")
+    policy = ACTPolicy(_make_act_dino_config(use_vae=False, fruit_seg_queries=4))
+    batch = _make_batch()
+    fruit_images = batch[CAMERA_KEY].clone()
+    mask = torch.zeros(1, 8, 12, dtype=torch.bool)
+    mask[:, 2:6, 3:9] = True
+    targets = [
+        {"boxes": torch.tensor([[0.25, 0.25, 0.75, 0.75]]), "masks": mask},
+        {"boxes": torch.empty(0, 4), "masks": mask[:0]},
+    ]
+    patch_maps = []
+
+    def track_patch_grad(_module, _inputs, outputs):
+        features = outputs["feature_map"]
+        features.retain_grad()
+        patch_maps.append(features)
+
+    hook = policy.model.backbone.register_forward_hook(track_patch_grad)
+    loss, metrics = policy(batch, fruit_batch=(fruit_images, targets), fruit_loss_weight=0.1)
+    hook.remove()
+    assert loss.item() == pytest.approx(metrics["action_loss"] + 0.1 * metrics["fruit_loss"])
+    loss.backward()
+    assert policy.fruit_head.mask_query.weight.grad.abs().sum() > 0
+    assert patch_maps[1].grad.abs().sum() > 0
+    assert policy.model.backbone.model.patch_embed.proj.weight.grad.abs().sum() > 0
+
+    obs = {CAMERA_KEY: batch[CAMERA_KEY], OBS_STATE: batch[OBS_STATE]}
+    expected = policy.predict_action_chunk(obs)
+    calls = []
+    hook = policy.model.backbone.register_forward_hook(lambda *args: calls.append(True))
+    actions, detections = policy.predict_action_and_fruit(obs)
+    hook.remove()
+    assert len(calls) == 1
+    torch.testing.assert_close(actions, expected)
+    assert detections[CAMERA_KEY]["masks"].shape == (2, 4, 8, 12)
+
+
 def test_corp_compresses_each_view_and_caches_prefix_during_sampling(monkeypatch):
     second_camera = f"{OBS_IMAGE}.wrist"
     visual_feature = PolicyFeature(type=FeatureType.VISUAL, shape=(3, 48, 64))
