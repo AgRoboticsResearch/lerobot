@@ -135,6 +135,12 @@ class ACTConfig(PreTrainedConfig):
     use_vae: bool = True
     latent_dim: int = 32
     n_vae_encoder_layers: int = 4
+    # Condition the CVAE encoder q(z | o_img, s, a) on ResNet visual tokens + 2D pos embeds.
+    # Default False preserves backward compatibility with existing checkpoints.
+    vae_encoder_use_vision: bool = False
+    # When vae_encoder_use_vision=True, detach visual tokens entering the CVAE encoder so only
+    # the policy decoder updates ResNet weights (CVAE still reads the latest visual features).
+    vae_encoder_detach_vision: bool = True
 
     # Inference.
     # Note: the value used in ACT when temporal ensembling is enabled is 0.01.
@@ -213,6 +219,8 @@ class ACTConfig(PreTrainedConfig):
     def validate_features(self) -> None:
         if not self.image_features and not self.env_state_feature:
             raise ValueError("You must provide at least one image or the environment state among the inputs.")
+        if self.vae_encoder_use_vision and not self.image_features:
+            raise ValueError("`vae_encoder_use_vision=True` requires at least one image feature.")
 
     @property
     def observation_delta_indices(self) -> dict[str, list] | None:
