@@ -112,11 +112,14 @@ def make_dataset(
             dataset_config.repo_id, root=dataset_config.root, revision=dataset_config.revision
         )
         if use_umi_relative_ee:
-            raw_action = ds_meta.features.get(ACTION)
-            raw_shape = None if raw_action is None else tuple(raw_action["shape"])
+            obs_deltas = trainable_config.observation_delta_indices
+            uses_ee_column = isinstance(obs_deltas, dict) and "observation.ee" in obs_deltas
+            pose_key = "observation.ee" if uses_ee_column else ACTION
+            raw_pose = ds_meta.features.get(pose_key)
+            raw_shape = None if raw_pose is None else tuple(raw_pose["shape"])
             if raw_shape != (7,):
                 raise ValueError(
-                    "UMI relative EE requires raw absolute action shape [7] "
+                    f"UMI relative EE requires raw '{pose_key}' shape [7] "
                     f"[xyz, axis-angle, gripper], got {raw_shape}."
                 )
         delta_timestamps = resolve_delta_timestamps(trainable_config, ds_meta)
@@ -159,12 +162,15 @@ def make_dataset(
         )
 
     if use_umi_relative_ee:
+        obs_deltas = trainable_config.observation_delta_indices
+        uses_ee_column = isinstance(obs_deltas, dict) and "observation.ee" in obs_deltas
         if not is_validation:
             dataset.meta.stats.update(
                 compute_umi_relative_ee_stats(
                     dataset.hf_dataset,
                     getattr(trainable_config, "chunk_size", None) or trainable_config.horizon,
                     identity_rot6d=bool(getattr(trainable_config, "umi_rot6d_identity_norm", False)),
+                    use_ee_column=uses_ee_column,
                 )
             )
         dataset.meta.info.features[ACTION] = {
