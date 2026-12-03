@@ -83,10 +83,14 @@ HOME_POSE_DEG = np.array([0.0, 50.60, -50.40, -1.21, 10.00, 0.00])
 SAFE_POSE_DEG = np.array([0.0, -2.08, 1.8, 1.35, 17.16, 0.0])
 START_POSE_DEG = np.array([0.0, 79.2, -31.3, 0.0,   -45.85, 0.0])
 
-# External DM4310 gripper (MIT mode, radians) — physical range of THIS rig
-# (2026-10-09 calibration): 0 rad = fully open, +0.95 rad = fully closed.
-GRIPPER_OPEN_RAD = 0.0
-GRIPPER_CLOSED_RAD = 0.95
+# External DM4310 gripper (MIT mode, radians) — physical range of THIS rig.
+# 2026-11-24 recalibration: the DM4310 zero was re-set at the CLOSED stop
+# (blade-jaw rebuild / stray home()), shifting the frame by ~-1.0 rad.
+# Hard stops measured: open ≈ -1.04, closed ≈ -0.128 (hand-pressed).
+# CLOSED deliberately sits 0.028 rad PAST the closed stop so norm=0 presses
+# into it with kp stiffness (grip pressure); OPEN is the open-stop target.
+GRIPPER_OPEN_RAD = -1.08
+GRIPPER_CLOSED_RAD = -0.1
 
 # Built-in Piper gripper (mm) — typical range
 GRIPPER_OPEN_MM = 0.0
@@ -229,8 +233,9 @@ class LoopState(Enum):
 def gripper_norm_to_external(gripper_norm: float, kp: float, kd: float) -> tuple:
     # Dataset/policy convention is 1.0=open, 0.0=closed (verified 2026-10-09:
     # episode starts ~0.996 in open-approach, ends ~0.05 grasped), the OPPOSITE
-    # of what the old mapping assumed. This rig: 0 rad=open, +0.95=closed, so
-    # close(0) -> +0.95 and open(1) -> 0.
+    # of what the old mapping assumed. This rig (2026-11-24 frame): -1.08 rad
+    # =open, -0.10 rad=closed (past the stop for grip pressure), so
+    # close(0) -> -0.10 and open(1) -> -1.08.
     pos = (1.0 - gripper_norm) * (GRIPPER_CLOSED_RAD - GRIPPER_OPEN_RAD) + GRIPPER_OPEN_RAD
     return kp, kd, pos
 
@@ -240,8 +245,8 @@ def gripper_norm_to_builtin(gripper_norm: float) -> float:
 
 
 def gripper_external_to_norm(pos_rad: float) -> float:
-    # Feedback direction must match the dataset too: physical open (0 rad) is
-    # norm 1.0, physical closed (+0.95) is norm 0.0.
+    # Feedback direction must match the dataset too: physical open (-1.08 rad)
+    # is norm 1.0, physical closed (-0.10 rad) is norm 0.0.
     return 1.0 - (pos_rad - GRIPPER_OPEN_RAD) / (GRIPPER_CLOSED_RAD - GRIPPER_OPEN_RAD)
 
 
@@ -269,7 +274,7 @@ def move_to_pose(piper, gripper, target_deg, *, label, gripper_kp=0.0, gripper_k
     logger.info(f"Moving to {label} pose: {target_deg}")
     piper.write_joints(target_deg)
     if gripper is not None and open_gripper:
-        gripper.send_command(kp=gripper_kp, kd=gripper_kd, position=0.0)
+        gripper.send_command(kp=gripper_kp, kd=gripper_kd, position=GRIPPER_OPEN_RAD)
     time.sleep(duration)
 
 
@@ -444,7 +449,7 @@ def parse_cameras_config(cameras_str: str | None) -> dict[str, CameraConfig]:
 # ---------------------------------------------------------------------------
 D405_VIEW_SCRIPT = os.environ.get(
     "SROI_D405_VIEW_SCRIPT",
-    os.path.expanduser("~/部署便宜相机实验/scripts/转换到D405视角.py"),
+    os.path.expanduser("~/20261019-部署便宜相机实验/scripts/转换到D405视角.py"),
 )
 USB_CAMERA_KEY = "camera"  # must match observation.images.camera in the checkpoint
 
@@ -1005,8 +1010,8 @@ def main():
         gripper = Gripper(port=args.gripper_port)
         try:
             gripper.connect()
-            gripper.send_command(kp=args.gripper_kp, kd=args.gripper_kd, position=0.0)
-            logger.info("External gripper connected (position=0, open)")
+            gripper.send_command(kp=args.gripper_kp, kd=args.gripper_kd, position=GRIPPER_OPEN_RAD)
+            logger.info("External gripper connected, commanding open (%.3f rad)", GRIPPER_OPEN_RAD)
         except Exception as e:
             logger.error(f"Gripper connection failed: {e}")
             piper.disconnect()
@@ -1021,7 +1026,7 @@ def main():
     logger.info(f"Moving to start pose: {START_POSE_DEG}")
     piper.write_joints(START_POSE_DEG)
     if gripper is not None:
-        gripper.send_command(kp=args.gripper_kp, kd=args.gripper_kd, position=0.0)
+        gripper.send_command(kp=args.gripper_kp, kd=args.gripper_kd, position=GRIPPER_OPEN_RAD)
     time.sleep(2.0)
 
     # ── 6. Connect cameras ─────────────────────────────────────────────
@@ -1065,7 +1070,7 @@ def main():
         logger.info(f"Moving to home pose: {HOME_POSE_DEG}")
         piper.write_joints(HOME_POSE_DEG)
         if gripper is not None:
-            gripper.send_command(kp=args.gripper_kp, kd=args.gripper_kd, position=0.0)
+            gripper.send_command(kp=args.gripper_kp, kd=args.gripper_kd, position=GRIPPER_OPEN_RAD)
         time.sleep(3.0)
         # Flush camera frames
         for cam_name, camera in cameras.items():

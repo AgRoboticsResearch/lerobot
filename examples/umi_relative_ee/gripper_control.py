@@ -15,8 +15,9 @@ How the deploy script controls the gripper (for reference):
     pos_rad = gripper.position                                  # read
 
 Degrees -> radians conversion:  rad = deg * pi / 180
-Working range (from deploy script):  OPEN = -0.139 rad (~-7.96°)
-                                     CLOSED =  0.734 rad (~ 42.05°)
+Working range (from deploy script, 2026-11-24):  OPEN = -1.08 rad (~-61.88°)
+                                     CLOSED = -0.10 rad (~ -5.73°, past the
+                                     hard stop at -0.128 for grip pressure)
 
 Usage:
     python gripper_control.py
@@ -59,9 +60,11 @@ DEFAULT_PIPER_SRC_PATH = os.path.normpath(os.path.abspath(os.path.join(
     os.path.dirname(__file__), "..", "..", "sroi-piper", "src",
 )))
 
-# Working range in radians, copied from deploy_umi_relative_ee_piper.py.
-GRIPPER_OPEN_RAD = 0
-GRIPPER_CLOSED_RAD = 0.95
+# Working range in radians, copied from deploy_umi_relative_ee_piper.py
+# (2026-11-24: motor zero re-set at hand-closed during blade-jaw rebuild;
+# hard stops: open ≈ -1.04, closed ≈ -0.128; CLOSED set past the stop).
+GRIPPER_OPEN_RAD = -1.08
+GRIPPER_CLOSED_RAD = -0.1
 
 
 def deg_to_rad(deg: float) -> float:

@@ -68,6 +68,8 @@ try:
         move_to_safe,
         parse_cameras_config,
         resync_ik_safety,
+        GRIPPER_CLOSED_RAD,
+        GRIPPER_OPEN_RAD,
     )
 except ModuleNotFoundError:
     # Supports direct execution from inside examples/umi_relative_ee.
@@ -90,6 +92,8 @@ except ModuleNotFoundError:
         move_to_safe,
         parse_cameras_config,
         resync_ik_safety,
+        GRIPPER_CLOSED_RAD,
+        GRIPPER_OPEN_RAD,
     )
 
 try:
@@ -937,7 +941,7 @@ def run(args: argparse.Namespace) -> None:
             gripper = Gripper(port=args.gripper_port)
             gripper.connect()
             gripper_connected = True
-            gripper.send_command(kp=args.gripper_kp, kd=args.gripper_kd, position=0.0)
+            gripper.send_command(kp=args.gripper_kp, kd=args.gripper_kd, position=GRIPPER_OPEN_RAD)
             logger.info("External gripper connected on %s", args.gripper_port)
         else:
             logger.info("Using built-in Piper gripper")
