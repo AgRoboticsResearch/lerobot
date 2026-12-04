@@ -31,6 +31,7 @@ RUNS = [
     ("π0.5 split-LoRA", "pi05_1459_500k", "#1baf7a"),
     ("dino-act", "act_dinov3_l1_seed1000_500000steps_from100k", "#eb6834"),
     ("dino-flow", "dino_flow_seed1000_500000steps_from100k", "#4a3aa7"),
+    ("CoRP", "corp_seed1000_500000steps", "#008300"),
 ]
 
 plt.rcParams.update({
