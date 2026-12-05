@@ -1,0 +1,102 @@
+{
+  "args": {
+    "pretrained_path": [
+      "experiments/act_latent_probe/tc_human_cvae_kl0_seed1000_20k/checkpoints/020000/pretrained_model"
+    ],
+    "repo_id": "lerobot/aloha_sim_transfer_cube_human",
+    "root": "datasets/aloha_sim_transfer_cube_human",
+    "episodes": "25-49",
+    "max_samples": 512,
+    "batch_size": 32,
+    "num_workers": 0,
+    "n_z": 16,
+    "probe": true,
+    "json_out": "experiments/act_after_real/probe_kl0_s1000.json",
+    "device": "cuda"
+  },
+  "results": [
+    {
+      "step": "020000",
+      "samples": 512,
+      "kl_mean": 166.89621417196824,
+      "kl_median": 167.39639886184102,
+      "kl_p90": 178.72603444800666,
+      "active_dims_0.25": 32,
+      "active_dims_0.01": 32,
+      "kl_top_dims": [
+        10.3124,
+        8.9072,
+        6.9959,
+        6.8708,
+        6.2856,
+        5.9558,
+        5.7046,
+        5.4873
+      ],
+      "mu_abs_mean": 1.6430614263460015,
+      "mu_abs_max": 7.902200222015381,
+      "sigma_mean": 0.03137249843309331,
+      "sigma_min": 0.004819284828038708,
+      "sigma_max": 0.12865590003675498,
+      "mu_var_explained_top1": 0.286465389322364,
+      "mu_var_explained_top4": 0.6446621902112412,
+      "mu_dims_for_95pct": 10,
+      "unit": "deg",
+      "err_z0": 62.928558349609375,
+      "delta_z_mu": 5.554941654205322,
+      "delta_z_posterior": 5.554895877838135,
+      "delta_z_prior": 3.9414515495300293,
+      "delta_z_prior_max": 86.75987243652344,
+      "probe_r2": {
+        "episode_progress": {
+          "mu": 0.810616052717412,
+          "state": 0.821843951297804,
+          "state+mu": 0.8836312612127308
+        },
+        "speed_rad_s": {
+          "mu": 0.031051433331354517,
+          "state": 0.17589756412833424,
+          "state+mu": 0.09073181926725815
+        },
+        "gripper_left": {
+          "mu": 0.717036081763534,
+          "state": 0.9999906851819129,
+          "state+mu": 0.9999804670359158
+        },
+        "gripper_right": {
+          "mu": 0.4887210996968754,
+          "state": 0.9999963261314491,
+          "state+mu": 0.9999930283620417
+        },
+        "action@+10": {
+          "mu": 0.7511325009660335,
+          "state": 0.8798817136521008,
+          "state+mu": 0.9291680383392976
+        },
+        "action@+25": {
+          "mu": 0.8284475715432028,
+          "state": 0.7210692245180584,
+          "state+mu": 0.8935625180571228
+        },
+        "action@+50": {
+          "mu": 0.8961801390866777,
+          "state": 0.5540572186382751,
+          "state+mu": 0.9034170540626122
+        },
+        "action@+99": {
+          "mu": 0.8345431895151671,
+          "state": 0.4401399074411361,
+          "state+mu": 0.8492022991665157
+        },
+        "action chunk (arm, pooled)": {
+          "mu": 0.8632244731139607,
+          "state": 0.6322394127524107,
+          "state+mu": 0.9134590150054652
+        },
+        "mu (all dims)": {
+          "state": 0.45760271053010726
+        }
+      }
+    }
+  ]
+}

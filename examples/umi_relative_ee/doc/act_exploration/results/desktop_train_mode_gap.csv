@@ -1,0 +1,16 @@
+# sim human-demo data; 128 samples from episodes 25-49 (training data), 4 batches; tools/act_train_mode_gap.py
+# kl in nats (float64); l1_posterior = L1 with z sampled from the posterior (what training minimises), l1_zero = L1 with z = 0 (deployment);
+# both in normalised units over all action dims and unpadded chunk steps. mode: eval (dropout off) vs train (dropout on, batch-norm batch statistics)
+checkpoint,mode,kl_nats,mu_abs_mean,sigma_mean,l1_posterior,l1_zero
+kl10 s0 @2000,eval,0.0106,0.017,1.00,0.214,0.214
+kl10 s0 @2000,train,0.1087,0.052,1.00,0.240,0.240
+kl1 s0 @2000,eval,0.0127,0.019,1.00,0.215,0.215
+kl1 s0 @2000,train,0.1241,0.056,1.00,0.243,0.243
+kl10 s0 @20000,eval,0.0004,0.003,1.00,0.097,0.097
+kl10 s0 @20000,train,0.0013,0.005,1.00,0.097,0.097
+kl1 s0 @20000,eval,0.0005,0.004,1.00,0.099,0.099
+kl1 s0 @20000,train,0.0016,0.006,1.00,0.100,0.100
+kl0 s1000 @20000,eval,166.5538,1.626,0.03,0.087,0.509
+kl0 s1000 @20000,train,162.5206,1.588,0.03,0.083,0.514
+official,eval,0.00003,0.001,1.00,0.049,0.049
+official,train,0.0001,0.001,1.00,0.051,0.051
