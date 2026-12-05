@@ -34,3 +34,7 @@ transfer_cube_human_n200,lerobot_act_aloha_sim_transfer_cube_human,True,chunk,ze
 transfer_cube_human_n200,tc_human_noVae_seed1000@100000,False,chunk,zero,100,,200,157,197,171,157,573.13
 transfer_cube_scripted,transfer_cube_scripted_kl10@020000,True,chunk,zero,100,,50,48,50,50,48,615.34
 transfer_cube_scripted,transfer_cube_scripted_kl10@020000,True,temporal_agg,zero,0.01,,50,50,50,50,50,651.42
+transfer_cube_human_klsmall,run20k_kl3e-4@020000,True,chunk,zero,100,,50,33,50,46,33,509.1
+transfer_cube_human_klsmall,run20k_kl3e-4@020000,True,chunk,prior,100,,50,20,47,37,20,325.5
+transfer_cube_human_klsmall,run20k_kl1e-4@020000,True,chunk,zero,100,,50,15,30,22,15,241.02
+transfer_cube_human_klsmall,run20k_kl1e-4@020000,True,chunk,prior,100,,50,3,16,8,3,29.48
