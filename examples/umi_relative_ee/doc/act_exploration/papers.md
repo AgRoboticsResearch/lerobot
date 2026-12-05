@@ -2,6 +2,7 @@
 
 > 整理日期：2026-12-05。仓库不存论文 PDF（仓库公开，且 PDF 会永久增大体积），这里只放 arXiv 链接和摘要。
 > 摘要来自阅读原文；标"未读"的只有来源信息。
+> 笔记本一侧 2026-12-05 补入第 5 节（与 ACT 改进相关的补充材料、PDF 的本地位置），并在 Mazza 条目下加了一条核对。
 
 ---
 
@@ -12,6 +13,7 @@
 - *Learning Fine-Grained Bimanual Manipulation with Low-Cost Hardware*，Zhao, Kumar, Levine, Finn，RSS 2023。https://arxiv.org/abs/2304.13705
 - 被检验的说法：Fig. 8(c) 人类演示数据下带 CVAE 35.3%、不带 2%；z 是"风格变量"；时序集成 +3.3%；chunk size k=1 约 1%。
 - 阅读笔记见 `notes/01_ACT_论文核心解析与源码对照.md`。
+- 笔记本本地另有一份"原文 vs 本仓库实现"的 16 条对照，见第 5.1 节。
 
 ### Kang，*The Latent That Never Was: A Forensic Re-run of the CVAE Ablation in Action Chunking Transformers*
 
@@ -45,6 +47,7 @@
 - arXiv:2605.22493，2026。https://arxiv.org/abs/2605.22493
 - 据 Kang 的转述：推导了保留不同行为所需的 KL 权重阈值；无 latent 的策略在标准基准上优于固定先验的 CVAE，在刻意构造的歧义任务上顺序反转。
 - 与"z 什么时候才有用"这个问题最接近，建议下一步阅读。
+- 笔记本 12-05 核对：下载后看到 arXiv v2（2026-09-30，55 页）的标题是 *Understanding Multimodality in Generative Behavioral Cloning*（Lorenzo Mazza、Sebastian Bodenstedt 等），与上面转述的标题不同。内容仍未读。
 
 ## 2. 设计参考：让 z 只编码条件决定不了的部分
 
@@ -83,3 +86,47 @@
 以下凭记忆列出，没有逐篇核对：KL 退火与削弱解码器（Bowman et al.，*Generating Sentences from a Continuous Space*，CoNLL 2016）、β-VAE（Higgins et al.，ICLR 2017）、free bits（Kingma et al.，*Improved Variational Inference with Inverse Autoregressive Flow*，NeurIPS 2016）、InfoVAE（Zhao et al.，CVPR 2019）、VampPrior（Tomczak & Welling，AISTATS 2018）、两阶段 VAE（Dai & Wipf，ICLR 2019）。
 
 它们解决的是"让 z 携带信息"。Kang 的 free bits 实验显示：能激活维度，不等于 z 有用；在本项目的语境下，携带的必须是条件决定不了的那部分才有意义。
+
+---
+
+## 5. 笔记本一侧补充的、与 ACT 改进相关的材料（2026-12-05）
+
+> 本目录只收与 ACT 改进直接相关的论文和补充材料。笔记本上其他方向的文章（学位论文、更长远的规划要用到的）不放在这里。
+> 本节多数条目只有来源信息和取自原文首页的摘要，笔记本一侧没有留下阅读笔记。写"未读"只表示这一侧没有可引用的笔记，不代表用户本人没读过。
+
+### 5.1 补充材料：ACT 原文与仓库实现的对照
+
+- ACT 原文的 PDF 笔记本本地早就有（`ALOHA_ACT_2304.13705.pdf`），2026-08-17 由助手通读全文，留下一份 16 条的"原文 vs 本仓库实现"对照和 5 条猜想（`ACT_学习疑问.md`，未入库，是否入库由用户决定）。其中和 CVAE、以及两边条件差异有关的几条：
+  - 第 13 条：原文的 CVAE 编码器输入动作序列和本体关节角，明确不含图像。
+  - 第 8 条：推理用 z=0，z 的维度是 32，与本仓库一致。
+  - 第 1、2 条：原文是 14 维绝对关节动作和真实的关节状态；本仓库是 10 维相对末端动作、20 维由动作派生的状态。台式机一侧用的是论文自己的数据和动作空间，笔记本一侧用的是末端相对动作，这是两边条件不同最主要的来源。
+  - 猜想第 3 条（笔记本一侧的助手写的）：CVAE 的价值取决于数据的多模态性；当时已经注意到本仓库的 KLD 塌缩到约 1e-5、推理用 z=0，CVAE 实际退化成 L1 回归。
+
+### 5.2 ACT 的 chunk 机制为什么有效
+
+- Lazzati, Stachowicz, Chen, Metelli, Wagenmaker, Levine，*Why Does Action Chunking Improve Behavioral Cloning Performance in Robotic Control?*，arXiv:2608.02547（2026-08）。https://arxiv.org/abs/2608.02547
+  - 取自原文摘要：已有的解释（时间一致性、缩短视野、表征学习）都解释不通。chunking 的收益来自更强的非马尔可夫表达能力和更小的复合误差，而这部分在多数场景下可以被"延迟策略"（用 k 步之前的观测预测当前动作）完全复现；此外还有一项"隐式集成"的收益。据此可以不用 chunking 就达到 chunking 的效果（把 chunk 策略当作带随机延迟的集成来部署），论文还提出了显式集成的新策略类。
+  - 与本项目的关系：针对的是 ACT 三个组件里的 chunking，和 CVAE 无关；与 `desktop_log.md` 5.6、5.7 关于 chunk size 和时序集成的结果相邻。未读。
+
+### 5.3 采摘任务上的 ACT 改进
+
+这两篇是 ACT 的改型，按"与 ACT 改进相关"收进来；它们同时也是笔记本一侧其他方向要用到的文章，用户确认不属于本范畴的话就删掉。
+
+- Fei, Lu, Hou, Peng，*Learning to Pick: A Visuomotor Policy for Clustered Strawberry Picking*，arXiv:2509.14530（2025-09）。https://arxiv.org/abs/2509.14530
+  - 取自原文摘要：4 自由度 SCARA 臂加遥操作接口采集演示，用"末端位姿辅助的 ACT"；在多种遮挡场景下优于直接套用的 ACT。
+  - 与本项目的关系：同一种作物上的 ACT 改进，改的是给策略的条件。未读。
+- Hu, Li, Huang, Chen, Hu, Yang, Wan，*HarvestPoint-ACT: Explicit Target Selection and Harvest-Point Conditioning for Robotic Fruit Harvesting under Occlusion*，arXiv:2608.18446（2026-08）。https://arxiv.org/abs/2608.18446
+  - 取自原文摘要：把"摘哪颗、在哪合爪"两个决定放到感知前端显式给出（实例分割加关键点分支预测采摘点，调度器按遮挡和路程排序选目标），选中的果实编码成 8 维状态喂给 ACT。棚架模拟装置上成功率 88%，重度遮挡下 75%。
+  - 与本项目的关系：给 ACT 一个显式的条件（目标），和 `notes/04` 里"用条件决定确定的那部分"是同一类思路。未读。
+
+### 5.4 笔记本一侧的实验用到、但没有读原文的方法
+
+和第 4 节一样，这两条是凭记忆列的，没有逐篇核对。
+
+- **WAE**：Tolstikhin, Bousquet, Gelly, Schölkopf，*Wasserstein Auto-Encoders*，ICLR 2018，arXiv:1711.01558。思路是把"每个样本的后验都拉向先验"改成只约束聚合后验。笔记本一侧的变体 C（先点燃、再把 KL 换成 MMD，见 `laptop_log.md` 4.4）依据的是这个思路。
+- **无偏 MMD² 估计量**：Gretton 等，*A Kernel Two-Sample Test*，JMLR 2012。分支 `exp/cvae-night-20261205` 里的 `_mmd_to_standard_normal` 是按它的形式写的。实现有已知缺陷：对聚合方差不敏感，带宽偏大。
+
+### 5.5 PDF 的本地位置（都不入库）
+
+- **笔记本**：`/home/ss/ACT_papers/`，有 ACT 原文和台式机一侧读过的 6 篇（Kang、Lynch、Mazza、Zhao 2509.18644、Lu 2602.12032、Malili 2611.17658），这 6 篇是 2026-12-05 从 arXiv 下载的。5.2、5.3 的三篇在 `~/可变chunk探索/ActionChunk有效在哪？/` 和 `~/桌面/`。
+- **台式机**：见各 `notes/` 文件开头的"本地 PDF"路径。

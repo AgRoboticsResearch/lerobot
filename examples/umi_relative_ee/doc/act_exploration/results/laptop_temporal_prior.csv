@@ -1,0 +1,10 @@
+checkpoint,xyz_zero_mm,rot_zero_deg,xyz_oracle_mu_mm,rot_oracle_deg,xyz_prior_ridge_mm,rot_prior_ridge_deg,xyz_prior_mlp_mm,rot_prior_mlp_deg,xyz_history_to_chunk_direct_mlp_mm,xyz_zero_plus_additive_correction_ridge_mm,r2_mu_hist5_ridge_val,r2_mu_hist5_mlp_val,jerk_xyz_zero_mm,jerk_rot_zero_deg,jerk_rot_prior_mlp_deg
+sweep kl1e-4 @40K (ee-frame features),22.74,3.376,5.58,1.154,16.438,2.489,15.897,2.366,17.212,16.522,0.188,0.198,0.375,0.052,0.073
+"sweep kl1e-4 @40K (world-frame features, seed 0)",22.74,3.376,5.58,1.154,16.479,2.478,15.698,2.342,17.247,,0.185,0.201,,,
+"sweep kl1e-4 @40K (world-frame features, seed 1)",22.74,3.376,5.58,1.154,16.519,2.475,15.536,2.395,16.906,,0.191,0.195,,,
+long kl1e-4 @80K (world-frame features),21.52,3.314,5.685,1.062,15.371,2.348,15.117,2.281,17.247,,0.179,0.2,,,
+long kl1e-4 @120K,21.71,3.245,4.478,0.938,16.141,2.305,15.913,2.213,17.212,16.914,0.165,0.196,0.352,0.043,0.044
+variant A @40K,17.693,3.223,11.142,2.033,17.27,2.97,17.283,2.949,17.212,18.156,0.159,0.183,0.546,0.079,0.077
+variant C @40K,18.236,3.271,6.383,1.355,15.437,2.338,14.921,2.267,17.212,17.347,0.333,0.356,0.572,0.087,0.076
+variant B @40K,16.46,3.404,5.984,1.248,18.203,3.155,18.493,3.176,17.212,17.458,0.048,0.047,0.507,0.078,0.076
+variant D kl3e-4 @40K,18.009,3.547,7.608,2.385,14.737,2.768,15.875,2.921,17.212,16.036,0.15,0.158,0.508,0.079,0.077
