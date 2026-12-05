@@ -7,6 +7,8 @@
 >
 > **一句话总结**：在 UMI 相对末端位姿范式下，20D `observation.state` 几乎不含空间上下文，导致原版 ACT 中“省略视觉的 CVAE 编码器” $q_\phi(z \mid s_t, a_{t:t+k})$ 的隐含前提失效；本次改动以零新增参数的方式为其补齐了可选的视觉条件输入（默认关闭以保持向后兼容），并同步修复了 `8d7583a` 迁移新 `ee_pair` 链时遗漏的归一化统计量 1 帧错位 Bug。
 
+> **更新（2026-12-05，台式机）**：本文 §1.1 末尾说原版 ALOHA 中 $z$ “真正编码节奏偏移和局部多峰风格”，这一说法没有得到实测支持。在 ACT 论文的仿真数据与真机 thread_velcro 数据上，kl 权重为 10 或 1 时 KL 都接近 0，解码器对 $z$ 几乎没有响应；去掉 KL 惩罚后 $z$ 抄写的是动作本身。独立研究（Kang，arXiv:2609.16745）结论相同，其实验还显示“只给编码器输入图像特征”不足以让 $z$ 有用。当前结论、数据与文献见 [`act_exploration/README.md`](act_exploration/README.md) 与 [`act_exploration/desktop_log.md`](act_exploration/desktop_log.md)。§4 的对照实验矩阵仍然有效，结果请记录到 [`act_exploration/laptop_log.md`](act_exploration/laptop_log.md)。
+
 ---
 
 ## 1. 核心理论动机：为什么 UMI 相对位姿下的 CVAE 编码器需要视觉条件？

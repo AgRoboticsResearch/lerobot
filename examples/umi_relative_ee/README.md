@@ -33,6 +33,8 @@ serialized processor names load directly.
 - Piper async server/client deployment: `doc/ASYNC_INFERENCE.md`
 - Recommended UMI trajectory interpolation and bounded-anchor design: `doc/umi_trajectory_interpolation.md`
 - Rotation normalization analysis (UMI identity vs. our per-dim scaling; jumpiness hypothesis + A/B test): `doc/rotation_normalization.md`
+- ACT CVAE visual conditioning and `ee_pair` stats fix: `doc/act_cvae_visual_conditioning_and_ee_stats.md`
+- Shared ACT/CVAE exploration log for desktop and laptop (consensus, open questions, results, papers): `doc/act_exploration/README.md`
 - Migration manifest and checksums: `../../docs/umi_migration_manifest.md`
 - Historical-tool smoke results: `../../docs/umi_legacy_tool_smoke.md`
 - Historical compatibility review: `doc/2026-07-10_umi_relative_ee_policy_compatibility.md`

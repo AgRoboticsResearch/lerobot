@@ -1,0 +1,79 @@
+{
+  "args": {
+    "pretrained_path": [
+      "experiments/act_real_thread_velcro/seed1000_amp/checkpoints/002500/pretrained_model"
+    ],
+    "repo_id": "lerobot/aloha_static_thread_velcro",
+    "root": "datasets/aloha_static_thread_velcro",
+    "episodes": "25-48",
+    "max_samples": 256,
+    "batch_size": 8,
+    "num_workers": 0,
+    "n_z": 16,
+    "probe": true,
+    "json_out": "experiments/act_real_thread_velcro/inspect_002500.json",
+    "device": "cpu"
+  },
+  "results": [
+    {
+      "step": "002500",
+      "samples": 256,
+      "kl_mean": 0.00789138995376276,
+      "kl_median": 0.00798414660467503,
+      "kl_p90": 0.00989975705392901,
+      "active_dims_0.25": 0,
+      "active_dims_0.01": 0,
+      "kl_top_dims": [
+        0.0007,
+        0.0006,
+        0.0006,
+        0.0004,
+        0.0004,
+        0.0004,
+        0.0003,
+        0.0003
+      ],
+      "mu_abs_mean": 0.014247049946561674,
+      "mu_abs_max": 0.07141649723052979,
+      "sigma_mean": 0.9982538850931232,
+      "sigma_min": 0.968671280316653,
+      "sigma_max": 1.0398401158997057,
+      "mu_var_explained_top1": 0.4020230799807127,
+      "mu_var_explained_top4": 0.7706312416186537,
+      "mu_dims_for_95pct": 15,
+      "unit": "deg",
+      "err_z0": 30.130178451538086,
+      "delta_z_mu": 0.00023383041843771935,
+      "delta_z_posterior": 0.0052504329942166805,
+      "delta_z_prior": 0.0052702585235238075,
+      "delta_z_prior_max": 0.0940573662519455,
+      "probe_r2": {
+        "episode_progress": {
+          "mu": 0.9663698961037221,
+          "state": 0.9355164773050437,
+          "state+mu": 0.9767264256656897
+        },
+        "speed_rad_s": {
+          "mu": 0.5323279412924382,
+          "state": 0.10280675054064403,
+          "state+mu": 0.6154108882162734
+        },
+        "gripper_left": {
+          "mu": 0.808400371292361,
+          "state": 0.999996286238467,
+          "state+mu": 0.9999601723678236
+        },
+        "gripper_right": {
+          "mu": 0.4131078099773282,
+          "state": 0.9999981720477816,
+          "state+mu": 0.9999882398073318
+        },
+        "action@+50": {
+          "mu": 0.887427064572346,
+          "state": 0.7725364047715165,
+          "state+mu": 0.9121018231854405
+        }
+      }
+    }
+  ]
+}
