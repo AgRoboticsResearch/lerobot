@@ -31,13 +31,44 @@ V3_ROOT = Path("/mnt/data1/strawberry_detection/data/extra_fruit_posttrain_v3")
 
 
 class FruitDetector(nn.Module):
-    def __init__(self, model_name, image_size, num_queries, *, pretrained, freeze=False):
+    def __init__(
+        self,
+        model_name,
+        image_size,
+        num_queries,
+        *,
+        pretrained,
+        freeze=False,
+        dense_masks=False,
+        depth_taps=False,
+        head_width=128,
+        decoder_layers=2,
+    ):
         super().__init__()
         self.backbone = DinoV3Backbone(model_name, pretrained, image_size, freeze=freeze)
-        self.head = FruitInstanceHead(self.backbone.out_channels, num_queries)
+        # The historical sampler uses the global CPU RNG after model initialization.
+        # Reserve the original initialization draws so wider arms see identical batches.
+        kwargs = {"dense_masks": dense_masks, "layers": decoder_layers}
+        self.head = FruitInstanceHead(self.backbone.out_channels, num_queries, **kwargs)
+        if head_width != 128:
+            with torch.random.fork_rng(devices=[]):
+                self.head = FruitInstanceHead(
+                    self.backbone.out_channels, num_queries, width=head_width, **kwargs
+                )
+        self.head.tap_weights = nn.Parameter(torch.zeros(3)) if depth_taps else None
 
     def forward(self, images):
-        return self.head(self.backbone(images)["feature_map"])
+        if self.head.tap_weights is None:
+            return self.head(self.backbone(images)["feature_map"])
+        # All four maps share a patch grid. Start at the final layer alone.
+        images = self.backbone._prepare_images(images)
+        maps = self.backbone.model.forward_intermediates(
+            images, indices=[2, 5, 8, 11], norm=True, intermediates_only=True
+        )
+        features = maps[-1]
+        for weight, earlier in zip(self.head.tap_weights, maps[:-1], strict=True):
+            features = features + weight * earlier
+        return self.head(features)
 
 
 def make_loader(args, backbone, num_queries, *, split, shuffle, device):
@@ -68,6 +99,10 @@ def pretrain(args, device):
         args.queries,
         pretrained=not args.random_init,
         freeze=args.freeze,
+        dense_masks=args.dense_masks,
+        depth_taps=args.depth_taps,
+        head_width=args.head_width,
+        decoder_layers=args.decoder_layers,
     ).to(device)
     loader = make_loader(args, model.backbone, args.queries, split="train", shuffle=True, device=device)
     batches = cycle(loader)
@@ -141,7 +176,16 @@ def evaluate(args, device):
     if standalone.is_file():
         config = json.loads((args.checkpoint.parent / "run_config.json").read_text())
         queries = config["queries"]
-        model = FruitDetector(config["backbone"], tuple(config["image_size"]), queries, pretrained=False)
+        model = FruitDetector(
+            config["backbone"],
+            tuple(config["image_size"]),
+            queries,
+            pretrained=False,
+            dense_masks=config.get("dense_masks", False),
+            depth_taps=config.get("depth_taps", False),
+            head_width=config.get("head_width", 128),
+            decoder_layers=config.get("decoder_layers", 2),
+        )
         load_model(model, standalone, strict=True)
         backbone = model.backbone
         predict = model
@@ -209,6 +253,10 @@ def main():
     train.add_argument("--lr-head", type=float, default=1e-4)
     train.add_argument("--lr-backbone", type=float, default=1e-5)
     train.add_argument("--random-init", action="store_true")
+    train.add_argument("--dense-masks", action="store_true")
+    train.add_argument("--head-width", type=int, default=128)
+    train.add_argument("--decoder-layers", type=int, default=2)
+    train.add_argument("--depth-taps", action="store_true")
     train.add_argument("--freeze", action="store_true")
     train.set_defaults(run=pretrain)
 

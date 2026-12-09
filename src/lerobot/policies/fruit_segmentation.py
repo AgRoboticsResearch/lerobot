@@ -20,16 +20,25 @@ MASK_UPSAMPLE = 4
 class FruitInstanceHead(nn.Module):
     """Learned object queries with foreground, box, and per-query mask predictions."""
 
-    def __init__(self, in_channels: int, num_queries: int) -> None:
+    def __init__(
+        self,
+        in_channels: int,
+        num_queries: int,
+        *,
+        dense_masks: bool = False,
+        width: int = 128,
+        layers: int = 2,
+    ) -> None:
         super().__init__()
-        width = 128
+        if width <= 0 or width % 4 or layers < 1:
+            raise ValueError("Head width must be a positive multiple of four and layers must be positive.")
         self.project = nn.Conv2d(in_channels, width, 1)
         self.position = nn.Linear(2, width)
         self.queries = nn.Embedding(num_queries, width)
         layer = nn.TransformerDecoderLayer(
             width, nhead=4, dim_feedforward=4 * width, dropout=0.0, batch_first=True, norm_first=True
         )
-        self.decoder = nn.TransformerDecoder(layer, num_layers=2, norm=nn.LayerNorm(width))
+        self.decoder = nn.TransformerDecoder(layer, num_layers=layers, norm=nn.LayerNorm(width))
         self.objectness = nn.Linear(width, 1)
         nn.init.constant_(self.objectness.bias, -2)
         self.box = nn.Sequential(nn.Linear(width, width), nn.GELU(), nn.Linear(width, 4))
@@ -39,6 +48,15 @@ class FruitInstanceHead(nn.Module):
             nn.GELU(),
             nn.Conv2d(64, 32, 1),
         )
+
+        self.mask_detail = None
+        if dense_masks:
+            # Each patch can learn distinct features for its 4 x 4 mask pixels.
+            with torch.random.fork_rng(devices=[]):
+                detail = nn.Conv2d(width, 32 * MASK_UPSAMPLE**2, 1)
+            nn.init.zeros_(detail.weight)
+            nn.init.zeros_(detail.bias)
+            self.mask_detail = nn.Sequential(detail, nn.PixelShuffle(MASK_UPSAMPLE))
 
     def forward(self, feature_map: Tensor) -> dict[str, Tensor]:
         features = self.project(feature_map)
@@ -57,6 +75,8 @@ class FruitInstanceHead(nn.Module):
         pixels = F.interpolate(
             self.mask_features(features), scale_factor=MASK_UPSAMPLE, mode="bilinear", align_corners=False
         )
+        if self.mask_detail is not None:
+            pixels = pixels + self.mask_detail(features)
         masks = torch.einsum("bqc,bchw->bqhw", self.mask_query(queries), pixels)
         return {"logits": self.objectness(queries).squeeze(-1), "boxes": boxes, "masks": masks}
 
