@@ -93,6 +93,11 @@ class ACTConfig(PreTrainedConfig):
     # instead of per-dim MIN_MAX scaling, matching canonical UMI. A/B test for
     # rotation jumpiness. See examples/umi_relative_ee/rotation_normalization.md.
     umi_rot6d_identity_norm: bool = False
+    # Append each observation's binary target mask after RGB as a fourth image
+    # channel (Reach AnyPoint labels exported with target masks).
+    concat_target_mask: bool = False
+    # Cover the complete Reach AnyPoint trajectory with the action chunk.
+    reach_anypoint_full_trajectory: bool = False
 
     # Deprecated fields retained so existing processor-based ACT checkpoints
     # can be decoded without rewriting train_config.json.
@@ -206,6 +211,11 @@ class ACTConfig(PreTrainedConfig):
     def validate_features(self) -> None:
         if not self.image_features and not self.env_state_feature:
             raise ValueError("You must provide at least one image or the environment state among the inputs.")
+        if self.concat_target_mask and any(feature.shape[0] != 4 for feature in self.image_features.values()):
+            raise ValueError(
+                "concat_target_mask needs 4-channel image features. "
+                "Use a Reach AnyPoint dataset exported with target masks."
+            )
 
     @property
     def observation_delta_indices(self) -> None:

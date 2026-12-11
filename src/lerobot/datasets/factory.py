@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import logging
+from pathlib import Path
 from pprint import pformat
 
 import torch
@@ -85,6 +86,11 @@ def make_dataset(
     dataset_config = dataset_config or cfg.dataset
     trainable_config = cfg.trainable_config
     use_umi_relative_ee = bool(getattr(trainable_config, "use_umi_relative_ee", False))
+    planned_motion = bool(dataset_config.root and
+        (Path(dataset_config.root)/'annotations/reach_anypoint/manifest.json').exists())
+    if planned_motion:
+        from .reach_anypoint_dataset import make_reach_anypoint_dataset
+        return make_reach_anypoint_dataset(cfg, None if not is_validation else dataset_config)
     if use_umi_relative_ee and trainable_config.type not in {"act", "smolvla", "pi05", "multi_task_dit"}:
         raise ValueError(
             "UMI relative-EE training is supported for policy.type=act, smolvla, pi05, or multi_task_dit."

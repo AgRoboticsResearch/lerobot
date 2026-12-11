@@ -8,6 +8,7 @@ state setup whenever ``--policy.use_umi_relative_ee=true``.
 
 from lerobot.configs import parser
 from lerobot.configs.train import TrainPipelineConfig
+import lerobot.policies  # noqa: F401  # registers policy types before --policy.type is parsed
 
 if __package__:
     from .reach_anypoint_dataset import train_with_reach_anypoint

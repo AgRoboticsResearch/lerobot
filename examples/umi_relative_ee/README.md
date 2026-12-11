@@ -359,6 +359,7 @@ per-action loop, which would re-base each target on a refreshed pose).
 
 The training entrypoints in this example automatically read independent planning chunks
 when `dataset.root` contains `annotations/reach_anypoint/manifest.json`, using the
-local [dataset adapter](reach_anypoint_dataset.py). The standard `lerobot-train`
-command does not load these annotations. See
+local [dataset adapter](reach_anypoint_dataset.py). The standard training factory also detects this manifest through the same shared library adapter. See
 [the dataset contract and training command](doc/reach_anypoint_dataset.md).
+Datasets exported with target masks can append the mask as a fourth image channel
+with `--policy.concat_target_mask=true` (ACT only).

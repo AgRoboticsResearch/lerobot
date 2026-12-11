@@ -255,6 +255,37 @@ class ACTTemporalEnsembler:
         return action
 
 
+def _widen_backbone_input(backbone_model: nn.Module, in_channels: int) -> None:
+    """Let a ResNet stem read `in_channels` instead of RGB, in place.
+
+    The pretrained RGB filters are kept and the extra channels start at zero, so the widened
+    model initially responds exactly like the pretrained one.
+    """
+    stem = backbone_model.conv1
+    if in_channels < stem.in_channels:
+        raise ValueError(f"image features need at least {stem.in_channels} channels, got {in_channels}")
+    if in_channels == stem.in_channels:
+        return
+    # Creating the layer draws random weights that are replaced right below. Keep them out of the
+    # random stream so the rest of the model initializes exactly as it does for RGB.
+    with torch.random.fork_rng(devices=[]):
+        widened = nn.Conv2d(
+            in_channels,
+            stem.out_channels,
+            kernel_size=stem.kernel_size,
+            stride=stem.stride,
+            padding=stem.padding,
+            bias=stem.bias is not None,
+        )
+    widened.weight = nn.Parameter(
+        torch.cat(
+            [stem.weight, stem.weight.new_zeros(stem.weight.shape[0], in_channels - stem.in_channels, *stem.weight.shape[2:])],
+            dim=1,
+        )
+    )
+    backbone_model.conv1 = widened
+
+
 class ACT(nn.Module):
     """Action Chunking Transformer: The underlying neural network for ACTPolicy.
 
@@ -328,6 +359,7 @@ class ACT(nn.Module):
                 weights=config.pretrained_backbone_weights,
                 norm_layer=FrozenBatchNorm2d,
             )
+            _widen_backbone_input(backbone_model, next(iter(config.image_features.values())).shape[0])
             # Note: The assumption here is that we are using a ResNet model (and hence layer4 is the final
             # feature map).
             # Note: The forward method of this returns a dict: {"feature_map": output}.
