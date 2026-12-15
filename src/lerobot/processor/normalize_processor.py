@@ -371,6 +371,15 @@ class _NormalizationMixin:
 
             min_val, max_val = stats["min"], stats["max"]
             denom = max_val - min_val
+            if feature_type == FeatureType.STATE:
+                # A constant sensor channel carried no variation during training.
+                # Keep its training value (-1) even with noisy FK feedback. UMI
+                # has already cached the unmodified pose for absolute decoding.
+                constant = denom == 0
+                if inverse:
+                    return (tensor + 1) / 2 * denom + min_val
+                delta = torch.where(constant & torch.isfinite(tensor), 0.0, tensor - min_val)
+                return 2 * delta / torch.where(constant, 1.0, denom) - 1
             # When min_val == max_val, substitute the denominator with a small epsilon
             # to prevent division by zero. This consistently maps an input equal to
             # min_val to -1, ensuring a stable transformation.

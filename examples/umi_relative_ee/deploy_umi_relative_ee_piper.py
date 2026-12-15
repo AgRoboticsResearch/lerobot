@@ -23,13 +23,14 @@ Usage:
 
 import argparse
 import logging
-import os
 import queue
 import sys
 import threading
 import time
 from contextlib import contextmanager
 from enum import Enum, auto
+from importlib import import_module
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -78,13 +79,11 @@ GRIPPER_CLOSED_RAD = -0.91
 GRIPPER_OPEN_MM = 0.0
 GRIPPER_CLOSED_MM = 55.0
 
-DEFAULT_URDF_PATH = os.path.normpath(os.path.abspath(os.path.join(
-    os.path.dirname(__file__), "..", "..", "sroi-piper",
-    "src", "utils", "piper_urdf", "piper_sroiv2.urdf",
-)))
-DEFAULT_PIPER_SRC_PATH = os.path.normpath(os.path.abspath(os.path.join(
-    os.path.dirname(__file__), "..", "..", "sroi-piper", "src",
-)))
+_PIPER_SRC = Path(__file__).resolve().parents[2] / "sroi-piper" / "src"
+if not _PIPER_SRC.is_dir():
+    _PIPER_SRC = _PIPER_SRC.parents[2] / "sroi-piper" / "src"
+DEFAULT_PIPER_SRC_PATH = str(_PIPER_SRC)
+DEFAULT_URDF_PATH = str(_PIPER_SRC / "utils" / "piper_urdf" / "piper_sroiv2.urdf")
 DEFAULT_DEPLOY_FRAME = "camera_link"
 
 
@@ -119,7 +118,7 @@ _KEYMAP_HELP = """
 ║  SPACE      pause control — arm holds pose, overlay live     ║
 ║  q          move to START pose, then pause control           ║
 ║  r          move to SAFE pose, then pause control            ║
-║  . (period) execute one chunk (~30 actions) then re-pause    ║
+║  . (period) execute one predicted chunk then re-pause       ║
 ║  h          reprint this keymap                              ║
 ║  ESC        graceful shutdown (cleanup + safe pose)          ║
 ║  Ctrl+C     force quit (same cleanup)                        ║
@@ -278,7 +277,7 @@ def resync_ik_safety(ik_pipeline, kinematics, piper):
 # ---------------------------------------------------------------------------
 
 def get_kinematic_transforms(urdf_path: str) -> tuple[np.ndarray, np.ndarray]:
-    """Return T_opt_cam (optical→cam) and T_cam_ee (cam→ee) at the neutral pose.
+    """Return T_opt_cam (camera_link → optical) and T_cam_ee (ee_link → camera_link).
 
     These are static transforms between fixed links, so we use placo's RobotWrapper
     directly for FK — no KinematicsSolver (that's IK-only machinery). The flags skip
@@ -400,17 +399,105 @@ def parse_cameras_config(cameras_str: str | None) -> dict[str, CameraConfig]:
 
 def load_policy_and_processors(model_path: str, device: torch.device):
     """Load any supported policy and its checkpointed relative-EE processors."""
+    nested = Path(model_path).expanduser() / "pretrained_model"
+    if (nested / "config.json").is_file():
+        model_path = str(nested)
     policy_config = PreTrainedConfig.from_pretrained(model_path)
+    policy_config.device = str(device)
     policy_class = get_policy_class(policy_config.type)
-    policy = policy_class.from_pretrained(model_path, local_files_only=True)
-    policy.eval()
-    policy.config.device = str(device)
+    if policy_config.type == "act":
+        policy_config.pretrained_backbone_weights = None
+    policy = policy_class.from_pretrained(
+        model_path, config=policy_config, local_files_only=True, strict=policy_config.type == "act"
+    )
     preprocessor, postprocessor = make_pre_post_processors(
         policy_cfg=policy.config,
         pretrained_path=model_path,
         preprocessor_overrides={"device_processor": {"device": str(device)}},
     )
     return policy, preprocessor, postprocessor
+
+
+def load_target_mask_provider(policy, spec, cameras_config, device):
+    if not getattr(policy.config, "concat_target_mask", False):
+        if spec:
+            raise ValueError("--target_mask_provider requires a mask-conditioned checkpoint")
+        return None
+    module, _, factory = (spec or "").partition(":")
+    if not module or not factory:
+        raise ValueError("This checkpoint requires --target_mask_provider MODULE:FACTORY")
+    expected_keys = {f"observation.images.{name}" for name in cameras_config}
+    if expected_keys != set(policy.config.image_features):
+        raise ValueError(f"Configure the checkpoint camera keys: {list(policy.config.image_features)}")
+    for name, config in cameras_config.items():
+        channels, height, width = policy.config.image_features[f"observation.images.{name}"].shape
+        if (channels, height, width) != (4, config.height, config.width):
+            raise ValueError(f"Configure camera {name} at {width}x{height} for the four-channel checkpoint")
+        if getattr(config, "color_mode", "rgb") != "rgb":
+            raise ValueError(f"Configure camera {name} in RGB mode")
+    provider = getattr(import_module(module), factory)(device.type)
+    if not callable(provider):
+        raise TypeError("The target mask factory must return a callable")
+    return provider
+
+
+def camera_observation(image_rgb, target_mask_provider=None):
+    """Build a float32 BCHW input from uint8 RGB and a binary mask."""
+    rgb = np.asarray(image_rgb)
+    if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.dtype != np.uint8:
+        raise ValueError("Expected a uint8 HWC RGB frame")
+    if target_mask_provider is not None:
+        mask = target_mask_provider(rgb)
+        if mask is None:
+            return None
+        mask = np.asarray(mask)
+        if mask.shape != rgb.shape[:2] or not np.isin(mask, (0, 1, 255)).all():
+            raise ValueError("The target mask must be binary on the camera RGB grid")
+        if not mask.any():
+            return None
+        rgb = np.concatenate((rgb, (mask != 0).astype(np.uint8)[..., None] * 255), axis=2)
+    image_chw = rgb.transpose(2, 0, 1).astype(np.float32)
+    image_chw /= 255
+    return torch.from_numpy(image_chw).unsqueeze(0)
+
+
+def camera_preview(observation):
+    image = observation[0].cpu().numpy()
+    img_bgr = cv2.cvtColor((image[:3].transpose(1, 2, 0) * 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
+    if image.shape[0] == 4:
+        mask = image[3].astype(bool)
+        img_bgr[mask] = (0.6 * img_bgr[mask] + 0.4 * np.array([0, 255, 255])).astype(np.uint8)
+    return img_bgr
+
+
+def retime_camera_link_waypoints(
+    current_pose_base: np.ndarray,
+    predicted_poses_base: np.ndarray,
+    *,
+    fps: int,
+    speed_m_s: float,
+    angular_speed_rad_s: float,
+    tcp_offset_m: float,
+) -> np.ndarray:
+    """Interpolate base-frame poses at control ticks while bounding TCP and angular speed."""
+    from scipy.spatial.transform import Rotation
+
+    poses_base = np.concatenate((current_pose_base[None], predicted_poses_base))
+    rotations_base = Rotation.from_rotvec(poses_base[:, 3:6])
+    rotations_step = (rotations_base[:-1].inv() * rotations_base[1:]).as_rotvec()
+    chunks = []
+    for start, end, rotation_base_start, rotation_step in zip(
+        poses_base[:-1], poses_base[1:], rotations_base[:-1], rotations_step, strict=True
+    ):
+        angle_rad = np.linalg.norm(rotation_step)
+        tcp_travel_bound_m = np.linalg.norm(end[:3] - start[:3]) + tcp_offset_m * angle_rad
+        duration_s = max(tcp_travel_bound_m / speed_m_s, angle_rad / angular_speed_rad_s)
+        ticks = max(1, int(np.ceil(duration_s * fps)))
+        fractions = np.arange(1, ticks + 1)[:, None] / ticks
+        interpolated = start + fractions * (end - start)
+        interpolated[:, 3:6] = (rotation_base_start * Rotation.from_rotvec(fractions * rotation_step)).as_rotvec()
+        chunks.append(interpolated)
+    return np.concatenate(chunks)
 
 
 def add_policy_task(batch: dict, policy, task: str | None) -> None:
@@ -446,8 +533,21 @@ def parse_args():
     parser.add_argument("--deploy_frame", type=str, default=DEFAULT_DEPLOY_FRAME)
     parser.add_argument("--n_action_steps", type=int, default=30)
     parser.add_argument("--fps", type=int, default=30)
+    parser.add_argument(
+        "--waypoint_speed_m_s", type=float, default=None,
+        help="Retime full-trajectory camera_link waypoints to this TCP speed limit",
+    )
+    parser.add_argument("--waypoint_angular_speed_rad_s", type=float, default=0.5)
     parser.add_argument("--warm_start", action="store_true")
     parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument(
+        "--target_mask_provider", default=None, metavar="MODULE:FACTORY",
+        help="Factory taking a device string and returning a callable from uint8 RGB to a binary mask or None",
+    )
+    parser.add_argument(
+        "--gripper_open_is_one", action="store_true",
+        help="Use the dataset convention 0=closed, 1=open for model observations and actions",
+    )
     parser.add_argument("--no_vis", action="store_true",
                         help="Disable camera + trajectory visualization")
     parser.add_argument("--num_steps", type=int, default=0)
@@ -470,7 +570,14 @@ def parse_args():
              "Bare '--log' writes to logs/sync_<timestamp>.csv (+ .npz/.json); "
              "'--log PATH' uses PATH as the stem (suffixes added automatically).",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.waypoint_speed_m_s is not None:
+        limits = (args.waypoint_speed_m_s, args.waypoint_angular_speed_rad_s, args.fps, args.n_action_steps)
+        if not all(np.isfinite(value) and value > 0 for value in limits):
+            parser.error("Waypoint speed limits, fps and n_action_steps must be positive and finite")
+        if args.deploy_frame != "camera_link":
+            parser.error("Waypoint retiming requires --deploy_frame camera_link")
+    return args
 
 
 def run_dry_run(args):
@@ -481,11 +588,6 @@ def run_dry_run(args):
     logger.info(f"Loading policy from: {args.pretrained_path}")
     policy, preprocessor, postprocessor = load_policy_and_processors(args.pretrained_path, device)
     logger.info("Policy and processors loaded")
-
-    action_stats = extract_action_stats(preprocessor)
-
-    # Kinematic transforms for projection
-    T_opt_cam, T_cam_ee = get_kinematic_transforms(args.urdf_path)
 
     # Camera intrinsics
     camera_matrix = None
@@ -501,6 +603,7 @@ def run_dry_run(args):
     cameras_config = parse_cameras_config(args.cameras)
     if not cameras_config:
         raise ValueError("No cameras configured. Use --cameras to specify.")
+    target_mask_provider = load_target_mask_provider(policy, args.target_mask_provider, cameras_config, device)
     cameras = make_cameras_from_configs(cameras_config)
     for cam_name, camera in cameras.items():
         camera.connect()
@@ -526,10 +629,13 @@ def run_dry_run(args):
 
     if camera_matrix is None and not args.no_vis:
         logger.warning("No camera intrinsics — trajectory overlay disabled")
+    if camera_matrix is not None and not args.no_vis:
+        T_opt_cam, T_cam_ee = get_kinematic_transforms(args.urdf_path)
+        action_stats = extract_action_stats(preprocessor)
 
     # Identity state (no robot)
     current_state = np.array(
-        args.initial_state if args.initial_state else [0, 0, 0, 0, 0, 0, 0.5],
+        args.initial_state if args.initial_state else [0, 0, 0, 0, 0, 0, 1 if args.gripper_open_is_one else 0.5],
         dtype=np.float32,
     )
 
@@ -537,7 +643,7 @@ def run_dry_run(args):
     preprocessor.reset()
     postprocessor.reset()
 
-    step_count = 0
+    step_count = prediction_count = 0
     logger.info("Starting dry-run loop (Ctrl+C to stop)")
 
     try:
@@ -548,46 +654,43 @@ def run_dry_run(args):
             batch = {OBS_STATE: state_tensor}
             add_policy_task(batch, policy, args.task)
 
-            for cam_name, camera in cameras.items():
-                img = camera.read()
-                img_float = img.astype(np.float32) / 255.0
-                img_chw = np.transpose(img_float, (2, 0, 1))
-                batch[f"observation.images.{cam_name}"] = (
-                    torch.from_numpy(img_chw).unsqueeze(0).to(device)
-                )
+            images_rgb = {name: camera.read() for name, camera in cameras.items()}
+            observations = {name: camera_observation(img, target_mask_provider) for name, img in images_rgb.items()}
+            if any(image is None for image in observations.values()):
+                step_count += 1
+                if step_count == 1 or step_count % 30 == 0:
+                    logger.info("No target mask; waiting for a strawberry")
+                if not args.no_vis:
+                    for name, img in images_rgb.items():
+                        cv2.imshow(f"DRY RUN: {name}", cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+                    if cv2.waitKey(1) == 27:
+                        break
+                continue
+            batch.update({f"observation.images.{name}": image for name, image in observations.items()})
 
-            with torch.no_grad():
+            with torch.inference_mode():
                 processed = preprocessor(batch)
                 pred_10d = policy.predict_action_chunk(processed)
+                actions_aa = postprocessor(pred_10d)
+            if isinstance(actions_aa, dict):
+                actions_aa = actions_aa["action"]
+            if not torch.isfinite(actions_aa).all():
+                raise ValueError("Policy returned non-finite poses")
+            prediction_count += 1
 
-            # Unnormalize to get relative rot6d actions
-            actions_rel = unnormalize_actions(pred_10d, action_stats).cpu().numpy()
-            actions_rel = actions_rel[0] if actions_rel.ndim == 3 else actions_rel
-
-            # Chain state if requested
+            # Reuse the decoded absolute pose when chaining simulated observations.
             if args.update_state:
-                from scipy.spatial.transform import Rotation
-                T_ref = np.eye(4)
-                T_ref[:3, :3] = Rotation.from_rotvec(current_state[3:6]).as_matrix()
-                T_ref[:3, 3] = current_state[:3]
-                T_rel_last = rot6d_to_matrix(actions_rel[-1])
-                T_abs_last = T_ref @ T_rel_last
-                current_state = np.concatenate([
-                    T_abs_last[:3, 3],
-                    Rotation.from_matrix(T_abs_last[:3, :3]).as_rotvec(),
-                    [actions_rel[-1, 9]],
-                ]).astype(np.float32)
+                current_state = actions_aa[0, -1].float().cpu().numpy().copy()
 
             # Project trajectory
             if not args.no_vis:
-                T_rel_list = [rot6d_to_matrix(a) for a in actions_rel]
-                traj_3d = relative_actions_to_3d_points(T_rel_list, T_opt_cam, T_cam_ee)
+                if camera_matrix is not None:
+                    actions_rel = unnormalize_actions(pred_10d, action_stats)[0].cpu().numpy()
+                    T_rel_list = [rot6d_to_matrix(a) for a in actions_rel]
+                    traj_3d = relative_actions_to_3d_points(T_rel_list, T_opt_cam, T_cam_ee)
 
                 for cam_name in cameras:
-                    cam_img = batch[f"observation.images.{cam_name}"].cpu().numpy()
-                    cam_img = np.transpose(cam_img[0], (1, 2, 0))
-                    cam_img = (cam_img * 255).astype(np.uint8)
-                    img_bgr = cv2.cvtColor(cam_img, cv2.COLOR_RGB2BGR)
+                    img_bgr = camera_preview(observations[cam_name])
 
                     if camera_matrix is not None:
                         pts_2d = project_points_to_image(traj_3d, camera_matrix)
@@ -597,8 +700,9 @@ def run_dry_run(args):
 
             elapsed = time.perf_counter() - t0
             fps_actual = 1.0 / max(elapsed, 1e-6)
-            if step_count % 10 == 0:
-                logger.info(f"Step {step_count}: {elapsed*1000:.0f}ms ({fps_actual:.0f} fps)")
+            if prediction_count == 1 or step_count % 10 == 0:
+                logger.info("Step %d: action chunk %s, %.0f ms (%.1f fps)",
+                            step_count, tuple(actions_aa.shape), elapsed * 1000, fps_actual)
             step_count += 1
 
             key = cv2.waitKey(1) if not args.no_vis else 0
@@ -608,13 +712,14 @@ def run_dry_run(args):
     except KeyboardInterrupt:
         pass
     finally:
-        cv2.destroyAllWindows()
+        if not args.no_vis:
+            cv2.destroyAllWindows()
         for cam_name, camera in cameras.items():
             try:
                 camera.disconnect()
             except Exception:
                 pass
-        logger.info(f"Dry-run done after {step_count} steps")
+        logger.info("Dry-run processed %d frames and predicted %d chunks", step_count, prediction_count)
 
 
 def main():
@@ -640,14 +745,24 @@ def main():
     with _timed_phase("load policy + processors"):
         policy, preprocessor, postprocessor = load_policy_and_processors(model_path, device)
     logger.info("Policy and processors loaded")
+    cameras_config = parse_cameras_config(args.cameras)
+    if not cameras_config:
+        raise ValueError("No cameras configured. Use --cameras to specify.")
+    target_mask_provider = load_target_mask_provider(policy, args.target_mask_provider, cameras_config, device)
+    if target_mask_provider is not None and args.deploy_frame != "camera_link":
+        raise ValueError("This Reach AnyPoint deployment requires --deploy_frame camera_link")
 
     # Visualization setup (shared by both modes)
     with _timed_phase("extract action stats"):
         action_stats = extract_action_stats(preprocessor) if not args.no_vis else None
     viz_T_opt_cam = viz_T_cam_ee = camera_matrix = None
-    if not args.no_vis:
+    tcp_offset_m = None
+    if not args.no_vis or args.waypoint_speed_m_s is not None:
         with _timed_phase("load kinematic transforms (URDF)"):
             viz_T_opt_cam, viz_T_cam_ee = get_kinematic_transforms(args.urdf_path)
+        if args.waypoint_speed_m_s is not None:
+            tcp_offset_m = float(np.linalg.norm(viz_T_cam_ee[:3, 3]))
+    if not args.no_vis:
         if args.camera_info_path:
             import json
             with open(args.camera_info_path) as f:
@@ -716,9 +831,6 @@ def main():
     time.sleep(2.0)
 
     # ── 6. Connect cameras ─────────────────────────────────────────────
-    cameras_config = parse_cameras_config(args.cameras)
-    if not cameras_config:
-        raise ValueError("No cameras configured. Use --cameras to specify.")
     cameras = make_cameras_from_configs(cameras_config)
     for cam_name, camera in cameras.items():
         camera.connect()
@@ -772,6 +884,7 @@ def main():
     chunk_ref_ee = None       # 7D EE pose that anchored the current chunk (T_anchor)
     chunk_rel = None          # raw per-step relative model output [T, D] for the current chunk
     chunk_idx = 0             # position within the current chunk (advances per pop)
+    previous_ee_aa = None
 
     logger.info(f"Starting control loop at {args.fps} Hz")
     print(_KEYMAP_HELP)
@@ -842,6 +955,7 @@ def main():
                         resync_ik_safety(ik_pipeline, kinematics, piper)
                         action_queue.clear()
                         chunk_traj_3d = None
+                        previous_ee_aa = None
                         state = LoopState.PAUSED
                         kb.drain()
                     elif key == "r":
@@ -855,6 +969,7 @@ def main():
                         resync_ik_safety(ik_pipeline, kinematics, piper)
                         action_queue.clear()
                         chunk_traj_3d = None
+                        previous_ee_aa = None
                         state = LoopState.PAUSED
                         kb.drain()
                     elif key == "s" and state == LoopState.PAUSED:
@@ -887,28 +1002,47 @@ def main():
                     grip_pos_mm = piper.read_gripper()
                     gripper_norm = gripper_builtin_to_norm(grip_pos_mm)
                 gripper_norm = np.clip(gripper_norm, 0.0, 1.0)
+                if args.gripper_open_is_one:
+                    gripper_norm = 1.0 - gripper_norm
 
                 ee_aa = ee_pose_aa_from_fk(kinematics, current_joints, gripper_norm)
                 diag["current_ee"] = ee_aa
-                diag["current_joints_rad"] = current_joints
-                state_tensor = torch.from_numpy(ee_aa).unsqueeze(0).to(device)
+                diag["current_joints_rad"] = np.deg2rad(current_joints)
+                model_state = ee_aa
+                if target_mask_provider is not None:
+                    model_state = np.stack((ee_aa if previous_ee_aa is None else previous_ee_aa, ee_aa))
+                    previous_ee_aa = ee_aa
+                state_tensor = torch.from_numpy(model_state).unsqueeze(0)
                 batch = {OBS_STATE: state_tensor}
                 add_policy_task(batch, policy, args.task)
 
                 # ── 8c. Read cameras into batch (viz deferred until 8e) ──
-                for cam_name, camera in cameras.items():
-                    img = camera.read()  # (H, W, 3) RGB uint8
-                    img_float = img.astype(np.float32) / 255.0
-                    img_chw = np.transpose(img_float, (2, 0, 1))
-                    batch[f"observation.images.{cam_name}"] = (
-                        torch.from_numpy(img_chw).unsqueeze(0).to(device)
-                    )
+                needs_preprocess = target_mask_provider is None or not action_queue
+                images_rgb = {
+                    name: camera.read() for name, camera in cameras.items() if needs_preprocess or not args.no_vis
+                }
+                observations = {}
+                if needs_preprocess:
+                    observations = {name: camera_observation(img, target_mask_provider) for name, img in images_rgb.items()}
+                if any(image is None for image in observations.values()):
+                    if state != LoopState.PAUSED:
+                        logger.warning("Target mask lost; press s to re-engage when the target is visible")
+                    state = LoopState.PAUSED
+                    single_chunk = False
+                    chunk_traj_3d = None
+                    if not args.no_vis:
+                        for name, img in images_rgb.items():
+                            cv2.imshow(f"Piper: {name}", cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+                        cv2.waitKey(1)
+                    log_tick()
+                    continue
+                batch.update({f"observation.images.{name}": image for name, image in observations.items()})
 
-                # Update the two-frame relative state every control tick. Generate
-                # and convert a complete chunk only when the absolute-action queue
-                # is empty, so every action retains the same chunk-start base pose.
-                with torch.no_grad():
-                    processed = preprocessor(batch)
+                # The legacy processor tracks history on each tick. The masked
+                # path passes the measured pose pair when requesting a new chunk.
+                if needs_preprocess:
+                    with torch.no_grad():
+                        processed = preprocessor(batch)
 
                 if len(action_queue) == 0:
                     with torch.no_grad():
@@ -928,20 +1062,27 @@ def main():
                         pred = pred["action"]
 
                     actions_aa = pred[0].cpu().numpy()
+                    if not np.isfinite(actions_aa).all():
+                        raise ValueError("Policy returned non-finite poses")
                     if step_count < 5:
                         logger.info(f"  Postprocessor output shape: {pred.shape}, dtype: {pred.dtype}")
                         logger.info(f"  First action_aa: {actions_aa[0]}")
                         logger.info(f"  Last action_aa:  {actions_aa[-1]}")
-                    action_queue = [
-                        actions_aa[i]
-                        for i in range(min(args.n_action_steps, len(actions_aa)))
-                    ]
+                    actions_aa = actions_aa[:args.n_action_steps]
+                    if args.waypoint_speed_m_s is not None:
+                        actions_aa = retime_camera_link_waypoints(
+                            ee_aa, actions_aa, fps=args.fps,
+                            speed_m_s=args.waypoint_speed_m_s,
+                            angular_speed_rad_s=args.waypoint_angular_speed_rad_s,
+                            tcp_offset_m=tcp_offset_m,
+                        )
+                    action_queue = list(actions_aa)
                     # UMI chunk provenance for the --log: this chunk is anchored at the
                     # current EE pose (ee_aa), and chunk_rel is its raw relative model
                     # output [T, D] (pred_norm, before the postprocessor made it absolute).
                     chunk_id += 1
                     chunk_ref_ee = ee_aa.copy()
-                    chunk_rel = pred_norm[0].detach().cpu().numpy()
+                    chunk_rel = pred_norm[0].detach().cpu().numpy() if args.waypoint_speed_m_s is None else None
                     chunk_idx = 0
                     logger.info(f"Predicted chunk of {len(action_queue)} actions")
 
@@ -972,11 +1113,11 @@ def main():
 
                 # ── 8e. Render viz with the freshly-computed overlay ─────
                 if not args.no_vis:
-                    for cam_name in cameras:
-                        cam_img = batch[f"observation.images.{cam_name}"].cpu().numpy()
-                        cam_img = np.transpose(cam_img[0], (1, 2, 0))
-                        cam_img = (cam_img * 255).astype(np.uint8)
-                        img_bgr = cv2.cvtColor(cam_img, cv2.COLOR_RGB2BGR)
+                    for cam_name, img in images_rgb.items():
+                        if cam_name in observations:
+                            img_bgr = camera_preview(observations[cam_name])
+                        else:
+                            img_bgr = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
                         if camera_matrix is not None and chunk_traj_3d is not None:
                             pts_2d = project_points_to_image(chunk_traj_3d, camera_matrix)
                             img_bgr = draw_trajectory_on_image(img_bgr, pts_2d)
@@ -985,6 +1126,8 @@ def main():
 
                 # ── 8f. PAUSED: arm holds pose, loop continues ───────────
                 if state == LoopState.PAUSED:
+                    if target_mask_provider is not None:
+                        action_queue.clear()
                     elapsed = time.perf_counter() - t0
                     diag["work_ms"] = elapsed * 1000.0
                     if elapsed < 1.0 / args.fps:
@@ -1032,6 +1175,8 @@ def main():
                     piper.write_joints(joint_values)
 
                     gripper_value = float(action_aa[6])
+                    if args.gripper_open_is_one:
+                        gripper_value = 1.0 - float(np.clip(gripper_value, 0.0, 1.0))
                     if gripper is not None:
                         kp, kd, pos_rad = gripper_norm_to_external(
                             gripper_value, args.gripper_kp, args.gripper_kd
@@ -1042,10 +1187,10 @@ def main():
                         piper.write_gripper(pos_mm)
 
                     diag.update(
-                        ik_ok=True, skip_reason=None, ik_joints_rad=joint_values,
+                        ik_ok=True, skip_reason=None, ik_joints_rad=np.deg2rad(joint_values),
                         gripper=gripper_value,
                         ee_delta_m=float(np.linalg.norm(action_aa[:3] - ee_aa[:3])),
-                        joint_delta_max_rad=float(np.max(np.abs(joint_values - current_joints))),
+                        joint_delta_max_rad=float(np.deg2rad(np.max(np.abs(joint_values - current_joints)))),
                     )
 
                 step_count += 1
@@ -1075,7 +1220,8 @@ def main():
         import traceback
         traceback.print_exc()
     finally:
-        cv2.destroyAllWindows()
+        if not args.no_vis:
+            cv2.destroyAllWindows()
         for cam_name, camera in cameras.items():
             try:
                 camera.disconnect()

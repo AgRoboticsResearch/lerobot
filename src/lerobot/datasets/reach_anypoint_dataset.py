@@ -111,6 +111,12 @@ class ReachAnyPointDataset(Dataset):
             raise ValueError("expected observation_camera_link action frame")
         if self.manifest.get("fps") != base_dataset.fps:
             raise ValueError("annotation FPS differs from LeRobot FPS")
+        self.waypoint_count = self.manifest.get("waypoint_count")
+        if self.manifest.get("time_policy") == "camera_link_waypoints_current_at_zero":
+            if type(self.waypoint_count) is not int or self.waypoint_count != chunk_size or chunk_size < 2:
+                raise ValueError("certified waypoint_count must equal the policy chunk size")
+        elif self.waypoint_count is not None:
+            raise ValueError("waypoint_count requires the camera_link waypoint time policy")
         self.records = {record["episode_index"]: record for record in self.manifest["samples"]}
         self.meta = base_dataset.meta
         self.episodes = base_dataset.episodes
@@ -146,9 +152,13 @@ class ReachAnyPointDataset(Dataset):
         with np.load(label_path, allow_pickle=False) as label:
             actions = label["action_camera_ref_7d"]
             times = label["trajectory_time_s"]
-            if len(times) != len(actions) or not np.allclose(
-                times, np.arange(len(times)) / self.manifest["fps"]
-            ):
+            if self.waypoint_count is None:
+                valid_times = (times.shape == (len(actions),)
+                               and np.allclose(times, np.arange(len(actions)) / self.manifest["fps"]))
+            else:
+                valid_times = (times.shape == (self.waypoint_count,) and len(actions) == self.waypoint_count
+                               and np.isfinite(times).all() and times[0] == 0 and np.all(np.diff(times) > 0))
+            if not valid_times:
                 raise ValueError(f"invalid execution timestamps: {label_path}")
             if not np.allclose(actions[0, :6], 0, atol=1e-6):
                 raise ValueError("first target must be current camera-link identity")

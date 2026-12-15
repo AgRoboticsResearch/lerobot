@@ -21,10 +21,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TypedDict, TypeVar, Unpack
 
-import packaging
 import safetensors
 from huggingface_hub import HfApi, ModelCard, ModelCardData, hf_hub_download
 from huggingface_hub.constants import SAFETENSORS_SINGLE_FILE
+from packaging.version import parse as parse_version
 from huggingface_hub.errors import HfHubHTTPError
 from safetensors.torch import load_model as load_model_as_safetensor, save_model as save_model_as_safetensor
 from torch import Tensor, nn
@@ -139,7 +139,7 @@ class PreTrainedPolicy(nn.Module, HubMixin, abc.ABC):
         kwargs = {"strict": strict}
 
         # Add device parameter for newer versions that support it
-        if packaging.version.parse(safetensors.__version__) >= packaging.version.parse("0.4.3"):
+        if parse_version(safetensors.__version__) >= parse_version("0.4.3"):
             kwargs["device"] = map_location
 
         # Load the model with appropriate kwargs

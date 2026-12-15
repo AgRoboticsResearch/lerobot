@@ -25,6 +25,7 @@ from lerobot.configs.policies import PreTrainedConfig
 from lerobot.datasets.dataset_metadata import LeRobotDatasetMetadata
 from lerobot.datasets.factory import resolve_delta_timestamps
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.datasets.reach_anypoint_dataset import ReachAnyPointDataset
 from lerobot.policies.factory import get_policy_class, make_pre_post_processors
 from lerobot.processor.umi_relative_ee_processor import axis_angle_to_matrix
 from lerobot.utils.collate import lerobot_collate_fn
@@ -41,6 +42,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pretrained_path", required=True)
     parser.add_argument("--dataset_root", required=True)
     parser.add_argument("--repo_id", default=None)
+    parser.add_argument("--video_backend", default=None)
+    parser.add_argument(
+        "--reach_anypoint_full_trajectory", action=argparse.BooleanOptionalAction, default=None,
+        help="Override the checkpoint's Reach AnyPoint trajectory sampling mode.",
+    )
+    parser.add_argument(
+        "--save_predictions", action="store_true",
+        help="Include each decoded action chunk and its unpadded target poses in the JSON report.",
+    )
     parser.add_argument(
         "--episode_indices",
         type=int,
@@ -115,7 +125,9 @@ def load_policy_and_processors(
     device: torch.device,
     legacy_full_action_noise: bool = False,
 ):
+    model_path = resolve_checkpoint_path(model_path)
     policy_config = PreTrainedConfig.from_pretrained(model_path)
+    policy_config.device = str(device)
     if not getattr(policy_config, "use_umi_relative_ee", False):
         raise ValueError(f"{model_path} is not a UMI relative-EE checkpoint")
 
@@ -136,7 +148,12 @@ def load_policy_and_processors(
         policy = PeftModel.from_pretrained(policy, model_path, config=peft_config)
     else:
         policy_class = get_policy_class(policy_config.type)
-        policy = policy_class.from_pretrained(model_path, local_files_only=True)
+        if policy_config.type == "act":
+            # The checkpoint already contains the trained backbone.
+            policy_config.pretrained_backbone_weights = None
+        policy = policy_class.from_pretrained(
+            model_path, config=policy_config, local_files_only=True, strict=policy_config.type == "act"
+        )
 
     core_policy = policy.get_base_model() if hasattr(policy, "get_base_model") else policy
     if policy_config.type in {"smolvla", "pi05"}:
@@ -152,6 +169,12 @@ def load_policy_and_processors(
         preprocessor_overrides={"device_processor": {"device": str(device)}},
     )
     return policy, preprocessor, postprocessor, policy_config
+
+
+def resolve_checkpoint_path(model_path: str) -> str:
+    path = Path(model_path).expanduser()
+    nested = path / "pretrained_model"
+    return str(nested if (nested / "config.json").is_file() else path)
 
 
 def rotation_error_deg(predicted: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -241,12 +264,12 @@ def main() -> None:
     if args.output_dir is None:
         import datetime as _dt
         args.output_dir = f"outputs/research_report/eval_{_dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s", force=True)
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("--device=cuda was requested but CUDA is unavailable")
 
     device = torch.device(args.device)
-    model_path = str(Path(args.pretrained_path).resolve())
+    model_path = resolve_checkpoint_path(str(Path(args.pretrained_path).resolve()))
     dataset_root = Path(args.dataset_root).resolve()
     repo_id = args.repo_id or f"local/{dataset_root.name}"
     policy, preprocessor, postprocessor, policy_config = load_policy_and_processors(
@@ -267,21 +290,37 @@ def main() -> None:
         raise ValueError(f"Episode indices out of range for {metadata.total_episodes} episodes: {invalid}")
     if metadata.episodes is None:
         raise RuntimeError("Dataset metadata does not contain episode records")
-    query_indices = choose_query_indices(
-        metadata.episodes,
-        episode_indices,
-        policy_config.chunk_size,
-        args.samples_per_episode,
-    )
+    planned_motion = (dataset_root / "annotations" / "reach_anypoint" / "manifest.json").is_file()
+    if planned_motion:
+        if any(int(metadata.episodes[episode]["length"]) != 1 for episode in episode_indices):
+            raise ValueError("Reach AnyPoint episodes must each contain one observation")
+        query_indices = [
+            (int(metadata.episodes[episode]["dataset_from_index"]), episode, 0)
+            for episode in episode_indices
+        ]
+    else:
+        query_indices = choose_query_indices(
+            metadata.episodes, episode_indices, policy_config.chunk_size, args.samples_per_episode
+        )
     if not query_indices:
         raise ValueError("No valid query frames were found")
 
     dataset = LeRobotDataset(
         repo_id,
         root=dataset_root,
-        delta_timestamps=resolve_delta_timestamps(policy_config, metadata),
+        delta_timestamps=None if planned_motion else resolve_delta_timestamps(policy_config, metadata),
         return_uint8=True,
+        video_backend=args.video_backend,
     )
+    full_trajectory = args.reach_anypoint_full_trajectory
+    if full_trajectory is None:
+        full_trajectory = getattr(policy_config, "reach_anypoint_full_trajectory", False)
+    if planned_motion:
+        dataset = ReachAnyPointDataset(
+            dataset, policy_config.chunk_size,
+            concat_target_mask=getattr(policy_config, "concat_target_mask", False),
+            full_trajectory=full_trajectory,
+        )
     logger.info(
         "Evaluating %s on %d/%d episodes and %d query frames",
         policy_config.type,
@@ -297,7 +336,7 @@ def main() -> None:
             policy_config.mask_padded_action_dims_at_inference,
         )
 
-    samples: list[dict[str, float]] = []
+    samples: list[dict[str, Any]] = []
     for sample_index, (dataset_index, episode_index, frame_index) in enumerate(query_indices):
         batch = lerobot_collate_fn([dataset[dataset_index]])
         if CAMERA_KEY in batch and batch[CAMERA_KEY].dtype == torch.uint8:
@@ -305,7 +344,7 @@ def main() -> None:
         if not batch.get("task"):
             batch["task"] = [args.task]
         padding = batch.get("action_is_pad")
-        if padding is not None and bool(padding.any()):
+        if not planned_motion and padding is not None and bool(padding.any()):
             raise RuntimeError(
                 f"Internal sampling error: episode {episode_index} frame {frame_index} is padded"
             )
@@ -319,13 +358,25 @@ def main() -> None:
             torch.cuda.manual_seed_all(args.seed + sample_index)
 
         ground_truth = batch[ACTION][0, 1:].to(torch.float32)
-        with torch.no_grad():
-            processed = preprocessor(batch)
+        # Supply the same previous/current state as deployment and keep the
+        # labelled future action out of the policy input.
+        if planned_motion:
+            observation = {key: value for key, value in batch.items() if key not in (ACTION, "action_is_pad")}
+            observation["observation.state"] = batch[ACTION][:, :2]
+        else:
+            observation = batch
+        with torch.inference_mode():
+            processed = preprocessor(observation)
             processed.pop(ACTION, None)
             predicted_model = policy.predict_action_chunk(processed)
             predicted = postprocessor(predicted_model).squeeze(0).to(torch.float32).cpu()
 
         steps = min(len(predicted), len(ground_truth))
+        if planned_motion:
+            steps = min(steps, int((~padding[0, 1:]).sum()))
+        if not torch.isfinite(predicted).all():
+            raise ValueError(f"Non-finite action chunk for episode {episode_index}, frame {frame_index}")
+        full_prediction = predicted
         predicted = predicted[:steps]
         ground_truth = ground_truth[:steps].cpu()
         rotation_error = rotation_error_deg(predicted, ground_truth)
@@ -362,6 +413,9 @@ def main() -> None:
                 "gt_xyz_jerk_m": gt_jerk["xyz_jerk_m"],
             }
         )
+        if args.save_predictions:
+            samples[-1]["predicted_action_7d"] = full_prediction.tolist()
+            samples[-1]["ground_truth_action_7d"] = ground_truth.tolist()
         if (sample_index + 1) % 50 == 0 or sample_index + 1 == len(query_indices):
             logger.info("Completed %d/%d query frames", sample_index + 1, len(query_indices))
 
@@ -370,6 +424,8 @@ def main() -> None:
         "checkpoint": model_path,
         "dataset_root": str(dataset_root),
         "dataset_total_episodes": metadata.total_episodes,
+        "action_frame": "observation_camera_link" if planned_motion else "dataset_reference_frame",
+        "reach_anypoint_full_trajectory": full_trajectory if planned_motion else None,
         "requested_episode_indices": episode_indices,
         "samples_per_episode": args.samples_per_episode,
         "seed": args.seed,
@@ -386,7 +442,12 @@ def main() -> None:
     }
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    checkpoint_name = f"{Path(model_path).parents[2].name}_{Path(model_path).parent.name}"
+    checkpoint_path = Path(model_path)
+    checkpoint_name = checkpoint_path.name
+    if checkpoint_path.name == "pretrained_model":
+        checkpoint_name = checkpoint_path.parent.name
+        if checkpoint_path.parent.parent.name == "checkpoints":
+            checkpoint_name = f"{checkpoint_path.parents[2].name}_{checkpoint_name}"
     report_path = output_dir / f"{checkpoint_name}_open_loop_metrics.json"
     report_path.write_text(json.dumps(report, indent=2) + "\n")
     logger.info("Saved %s", report_path)

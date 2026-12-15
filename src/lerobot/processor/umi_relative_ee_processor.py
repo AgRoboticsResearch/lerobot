@@ -52,7 +52,17 @@ def matrix_to_axis_angle(matrix: Tensor) -> Tensor:
     cos_theta = (matrix.diagonal(dim1=-2, dim2=-1).sum(dim=-1) - 1) / 2
     theta = torch.atan2(sin_theta_twice / 2, cos_theta)
     result = vector / (sin_theta_twice.unsqueeze(-1) + 1e-8) * theta.unsqueeze(-1)
-    return torch.where((sin_theta_twice < 1e-7).unsqueeze(-1), vector / 2, result)
+    # Near pi the skew part vanishes, just as at identity. The longest
+    # column of the symmetric axis projector is well-conditioned there.
+    symmetric = (matrix + matrix.transpose(-1, -2)) * 0.5
+    eye = torch.eye(3, dtype=matrix.dtype, device=matrix.device)
+    projector = symmetric - cos_theta[..., None, None] * eye
+    largest = projector.diagonal(dim1=-2, dim2=-1).argmax(dim=-1)
+    index = largest[..., None, None].expand(*largest.shape, 3, 1)
+    axis = torch.nn.functional.normalize(projector.gather(-1, index).squeeze(-1), dim=-1)
+    axis = torch.where((axis * vector).sum(-1, keepdim=True) < 0, -axis, axis)
+    regular = torch.where((sin_theta_twice < 1e-7).unsqueeze(-1), vector / 2, result)
+    return torch.where((cos_theta < -0.9999).unsqueeze(-1), axis * theta.unsqueeze(-1), regular)
 
 
 def matrix_to_rot6d(matrix: Tensor) -> Tensor:
