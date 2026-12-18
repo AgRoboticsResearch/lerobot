@@ -154,6 +154,8 @@ def from_tensor_to_numpy(x: torch.Tensor | Any) -> np.ndarray | float | int | An
 
 
 _COMPLEMENTARY_KEYS = (
+    "dataset_index",
+    "gripper_is_supervised",
     "task",
     "index",
     "task_index",

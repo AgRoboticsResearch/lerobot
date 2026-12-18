@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from dataclasses import dataclass, field
 
 from lerobot.transforms import ImageTransformsConfig
@@ -21,11 +22,24 @@ from lerobot.utils.import_utils import get_safe_default_video_backend
 
 
 @dataclass
+class DatasetSourceConfig:
+    """A local annotated dataset and its relative probability of being sampled."""
+
+    repo_id: str
+    root: str
+    weight: float = 1.0
+    source_session: str | None = None
+    # Only use planning rows from recordings present in this split's demonstrations.
+    match_demo_episodes: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.repo_id or not self.root or not math.isfinite(self.weight) or self.weight <= 0:
+            raise ValueError("Each source needs a repo_id, root and finite positive weight")
+
+
+@dataclass
 class DatasetConfig:
-    # You may provide a list of datasets here. `train.py` creates them all and concatenates them. Note: only data
-    # keys common between the datasets are kept. Each dataset gets and additional transform that inserts the
-    # "dataset_index" into the returned item. The index mapping is made according to the order in which the
-    # datasets are provided.
+    # For a mixture, this names the whole run's dataset. Individual roots are listed in sources.
     repo_id: str
     # Root directory for a concrete local dataset tree (e.g. 'dataset/path'). If None, local datasets are
     # looked up under $HF_LEROBOT_HOME/repo_id and Hub downloads use a revision-safe cache under $HF_LEROBOT_HOME/hub.
@@ -39,8 +53,14 @@ class DatasetConfig:
     # This reduces memory and speeds up DataLoader IPC. The training pipeline handles the conversion.
     return_uint8: bool = False
     streaming: bool = False
+    sources: list[DatasetSourceConfig] | None = None
 
     def __post_init__(self) -> None:
+        if self.sources is not None:
+            if len(self.sources) < 2 or len({s.repo_id for s in self.sources}) != len(self.sources):
+                raise ValueError("dataset.sources requires at least two distinct repo_ids")
+            if self.root is not None or self.episodes is not None or self.streaming or self.revision:
+                raise ValueError("Use separate local roots in dataset.sources without shared episode filters")
         if self.episodes is not None:
             if any(ep < 0 for ep in self.episodes):
                 raise ValueError(

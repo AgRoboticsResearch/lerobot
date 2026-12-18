@@ -15,7 +15,6 @@
 # limitations under the License.
 import logging
 from pathlib import Path
-from pprint import pformat
 
 import torch
 
@@ -27,7 +26,7 @@ from lerobot.utils.constants import ACTION, IMAGENET_STATS, OBS_PREFIX, OBS_STAT
 
 from .dataset_metadata import LeRobotDatasetMetadata
 from .lerobot_dataset import LeRobotDataset
-from .multi_dataset import MultiLeRobotDataset
+from .reach_anypoint_mixture import ReachAnyPointMixture, make_mixture
 from .streaming_dataset import StreamingLeRobotDataset
 from .umi_relative_ee_stats import compute_umi_relative_ee_stats
 
@@ -69,28 +68,31 @@ def resolve_delta_timestamps(
 
 def make_dataset(
     cfg: TrainPipelineConfig, dataset_config: DatasetConfig | None = None
-) -> LeRobotDataset | MultiLeRobotDataset:
+) -> LeRobotDataset | ReachAnyPointMixture:
     """Handles the logic of setting up delta timestamps and image transforms before creating a dataset.
 
     Args:
         cfg (TrainPipelineConfig): A TrainPipelineConfig config which contains a DatasetConfig and a PreTrainedConfig.
         dataset_config: Optional dataset override used for offline validation.
 
-    Raises:
-        NotImplementedError: The MultiLeRobotDataset is currently deactivated.
-
-    Returns:
-        LeRobotDataset | MultiLeRobotDataset
+    Local annotated sources are adapted independently before concatenation.
     """
+    config = dataset_config or cfg.dataset
+    if config.sources is not None:
+        return make_mixture(cfg, dataset_config)
+    if config.root and (Path(config.root) / "annotations/reach_anypoint/manifest.json").is_file():
+        from .reach_anypoint_dataset import make_reach_anypoint_dataset
+
+        return make_reach_anypoint_dataset(cfg, dataset_config)
+    return _make_standard_dataset(cfg, dataset_config)
+
+
+def _make_standard_dataset(cfg, dataset_config=None):
+    """Build native temporal queries, including UMI history and episode padding."""
     is_validation = dataset_config is not None
     dataset_config = dataset_config or cfg.dataset
     trainable_config = cfg.trainable_config
     use_umi_relative_ee = bool(getattr(trainable_config, "use_umi_relative_ee", False))
-    planned_motion = bool(dataset_config.root and
-        (Path(dataset_config.root)/'annotations/reach_anypoint/manifest.json').exists())
-    if planned_motion:
-        from .reach_anypoint_dataset import make_reach_anypoint_dataset
-        return make_reach_anypoint_dataset(cfg, None if not is_validation else dataset_config)
     if use_umi_relative_ee and trainable_config.type not in {"act", "smolvla", "pi05", "multi_task_dit"}:
         raise ValueError(
             "UMI relative-EE training is supported for policy.type=act, smolvla, pi05, or multi_task_dit."
@@ -140,18 +142,7 @@ def make_dataset(
                 return_uint8=True,
             )
     else:
-        raise NotImplementedError("The MultiLeRobotDataset isn't supported for now.")
-        dataset = MultiLeRobotDataset(
-            dataset_config.repo_id,
-            # TODO(aliberts): add proper support for multi dataset
-            # delta_timestamps=delta_timestamps,
-            image_transforms=image_transforms,
-            video_backend=dataset_config.video_backend,
-        )
-        logging.info(
-            "Multiple datasets were provided. Applied the following index mapping to the provided datasets: "
-            f"{pformat(dataset.repo_id_to_index, indent=2)}"
-        )
+        raise NotImplementedError("For local Reach AnyPoint datasets, use dataset.sources.")
 
     if use_umi_relative_ee:
         if not is_validation:

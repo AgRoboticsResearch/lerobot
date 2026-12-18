@@ -144,7 +144,13 @@ class ACTPolicy(PreTrainedPolicy):
 
         abs_err = F.l1_loss(batch[ACTION], actions_hat, reduction="none")
         valid_mask = ~batch["action_is_pad"].unsqueeze(-1)
-        num_valid = valid_mask.sum() * abs_err.shape[-1]
+        if "gripper_is_supervised" in batch:
+            # UMI keeps the absolute opening last. Geometry provides no grasp labels.
+            valid_mask = valid_mask.expand_as(abs_err).clone()
+            valid_mask[..., -1] &= batch["gripper_is_supervised"].view(-1, 1)
+            num_valid = valid_mask.sum()
+        else:
+            num_valid = valid_mask.sum() * abs_err.shape[-1]
         l1_loss = (abs_err * valid_mask).sum() / num_valid.clamp_min(1)
 
         loss_dict = {"l1_loss": l1_loss.item()}

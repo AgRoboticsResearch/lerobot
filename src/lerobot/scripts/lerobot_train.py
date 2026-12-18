@@ -44,6 +44,7 @@ from lerobot.common.wandb_utils import WandBLogger
 from lerobot.configs import parser
 from lerobot.configs.train import TrainPipelineConfig
 from lerobot.datasets import EpisodeAwareSampler, make_dataset
+from lerobot.datasets.reach_anypoint_mixture import ReachAnyPointMixture, check_mixture_validation
 from lerobot.envs import close_envs, make_env, make_env_pre_post_processors
 from lerobot.optim.factory import make_optimizer_and_scheduler
 from lerobot.policies import PreTrainedPolicy, make_policy, make_pre_post_processors
@@ -173,7 +174,10 @@ def _make_offline_dataloader(
     persistent_workers: bool = True,
 ) -> torch.utils.data.DataLoader:
     """Create a shuffled training or deterministic validation dataloader."""
-    if hasattr(policy_config, "drop_n_last_frames"):
+    if isinstance(dataset, ReachAnyPointMixture):
+        sampler = dataset.training_sampler() if shuffle else None
+        dataloader_shuffle = False
+    elif hasattr(policy_config, "drop_n_last_frames"):
         sampler = EpisodeAwareSampler(
             dataset.meta.episodes["dataset_from_index"],
             dataset.meta.episodes["dataset_to_index"],
@@ -385,6 +389,9 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
         dataset = make_dataset(cfg)
         if validation_enabled:
             validation_dataset = make_dataset(cfg, dataset_config=cfg.validation_dataset)
+
+    if validation_dataset is not None:
+        check_mixture_validation(dataset, validation_dataset)
 
     # Create environment used for evaluating checkpoints during training on simulation data.
     # On real-world data, no need to create an environment as evaluations are done outside train.py,
