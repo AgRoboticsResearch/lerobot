@@ -96,6 +96,9 @@ class ACTConfig(PreTrainedConfig):
     # Append each observation's binary target mask after RGB as a fourth image
     # channel (Reach AnyPoint labels exported with target masks).
     concat_target_mask: bool = False
+    # The dataset still transports RGB and mask together. Older checkpoints
+    # without this field have a four-channel ResNet stem.
+    separate_mask_encoder: bool = False
     # Cover the complete Reach AnyPoint trajectory with the action chunk.
     reach_anypoint_full_trajectory: bool = False
 
@@ -209,6 +212,8 @@ class ACTConfig(PreTrainedConfig):
         return None
 
     def validate_features(self) -> None:
+        if self.separate_mask_encoder and (not self.concat_target_mask or len(self.image_features) != 1):
+            raise ValueError("separate_mask_encoder requires one camera with concat_target_mask enabled")
         if not self.image_features and not self.env_state_feature:
             raise ValueError("You must provide at least one image or the environment state among the inputs.")
         if self.concat_target_mask and any(feature.shape[0] != 4 for feature in self.image_features.values()):

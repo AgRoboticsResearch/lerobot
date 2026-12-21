@@ -365,7 +365,8 @@ class ACT(nn.Module):
                 weights=config.pretrained_backbone_weights,
                 norm_layer=FrozenBatchNorm2d,
             )
-            _widen_backbone_input(backbone_model, next(iter(config.image_features.values())).shape[0])
+            if not config.separate_mask_encoder:
+                _widen_backbone_input(backbone_model, next(iter(config.image_features.values())).shape[0])
             # Note: The assumption here is that we are using a ResNet model (and hence layer4 is the final
             # feature map).
             # Note: The forward method of this returns a dict: {"feature_map": output}.
@@ -408,6 +409,17 @@ class ACT(nn.Module):
         self.action_head = nn.Linear(config.dim_model, self.config.action_feature.shape[0])
 
         self._reset_parameters()
+        if config.separate_mask_encoder:
+            # Retain absolute target location and silhouette on the 480x640
+            # camera's stride-32 grid. A global average would discard location.
+            self.mask_encoder = nn.Sequential(
+                nn.AdaptiveAvgPool2d((15, 20)),
+                nn.Flatten(),
+                nn.Linear(15 * 20, config.dim_model),
+                nn.GELU(),
+                nn.Linear(config.dim_model, config.dim_model),
+                nn.LayerNorm(config.dim_model),
+            )
 
     def _reset_parameters(self):
         """Xavier-uniform initialization of the transformer parameters as in the original code."""
@@ -507,11 +519,15 @@ class ACT(nn.Module):
         if self.config.env_state_feature:
             encoder_in_tokens.append(self.encoder_env_state_input_proj(batch[OBS_ENV_STATE]))
 
+        target_embedding = None
         if self.config.image_features:
             # For a list of images, the H and W may vary but H*W is constant.
             # NOTE: If modifying this section, verify on MPS devices that
             # gradients remain stable (no explosions or NaNs).
             for img in batch[OBS_IMAGES]:
+                if self.config.separate_mask_encoder:
+                    img, mask = img.split((3, 1), dim=1)
+                    target_embedding = self.mask_encoder(mask)
                 cam_features = self.backbone(img)["feature_map"]
                 cam_pos_embed = self.encoder_cam_feat_pos_embed(cam_features).to(dtype=cam_features.dtype)
                 cam_features = self.encoder_img_feat_input_proj(cam_features)
@@ -532,11 +548,16 @@ class ACT(nn.Module):
         # Forward pass through the transformer modules.
         encoder_out = self.encoder(encoder_in_tokens, pos_embed=encoder_in_pos_embed)
         # TODO(rcadene, alexander-soare): remove call to `device` ; precompute and use buffer
-        decoder_in = torch.zeros(
-            (self.config.chunk_size, batch_size, self.config.dim_model),
-            dtype=encoder_in_pos_embed.dtype,
-            device=encoder_in_pos_embed.device,
-        )
+        # Condition every action query on the target before cross-attention
+        # to the RGB and state tokens. Time is encoded by decoder_pos_embed.
+        if target_embedding is not None:
+            decoder_in = target_embedding.unsqueeze(0).expand(self.config.chunk_size, -1, -1)
+        else:
+            decoder_in = torch.zeros(
+                (self.config.chunk_size, batch_size, self.config.dim_model),
+                dtype=encoder_in_pos_embed.dtype,
+                device=encoder_in_pos_embed.device,
+            )
         decoder_out = self.decoder(
             decoder_in,
             encoder_out,
